@@ -84,6 +84,8 @@ import {
   type DatabaseInitializationPlan,
   type DockerExecutionOptions,
   type DockerExecutionResult,
+  type ProvisioningResumeReport,
+  type ProvisioningStage,
   parseProvisionerManifestText,
   parseBootstrapStateManifest,
   parseSecretStateManifest,
@@ -500,6 +502,7 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
     readonly removedBootstrapIds: string[] = [];
     beforeBootstrapStop: ((identity: string) => void) | undefined;
   beforeBootstrapStart: ((identity: string) => void) | undefined;
+  beforeBootstrapStartDispatch: ((identity: string) => void) | undefined;
     beforeBootstrapRemove: ((identity: string) => void) | undefined;
     private nextBootstrapId = 1;
 
@@ -665,6 +668,7 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
         this.failStartBeforeDispatch = false;
         throw new Error("mocked pre-dispatch start failure");
       }
+      if (isBootstrapContainer) this.beforeBootstrapStartDispatch?.(identity);
       this.startRequests.push(identity);
       const operation = isBootstrapContainer ? "bootstrap:start" : "final:start";
       if (isBootstrapContainer) this.beforeBootstrapStart?.(identity);
@@ -1067,6 +1071,40 @@ async function createBootstrapStartFailureCheckpoint() {
 type BootstrapCreatedCheckpoint = Awaited<
   ReturnType<typeof createBootstrapCreatedCheckpoint>
 >;
+
+async function createRehearsalCreatedAfterIntegrationCheckpoint() {
+  const stateDirectory = createStateDirectory();
+  const docker = new FakeBootstrapAdapter();
+  const secretDirectoryFactory = new FakeSecretDirectoryFactory();
+  await createForTest(docker, createOptions(stateDirectory));
+  docker.beforeBootstrapStartDispatch = (identity) => {
+    if (docker.bootstrapSpecs.get(identity)?.target.purpose === "rehearsal") {
+      throw new Error("simulated interruption before rehearsal start dispatch");
+    }
+  };
+  await assert.rejects(
+    () => withExactTerminalAuthorization(
+      () => bootstrapPostgresTargets(docker, {
+        environment: safeEnvironment(),
+        stateDirectory,
+        mountInspector: new FakeSecretMountInspector(),
+        secretDirectoryFactory,
+      }),
+    ),
+  );
+  docker.beforeBootstrapStartDispatch = undefined;
+  return {
+    stateDirectory,
+    docker,
+    secretDirectoryFactory,
+    cleanup: () => {
+      rmSync(stateDirectory, { recursive: true, force: true });
+      for (const path of secretDirectoryFactory.paths) {
+        rmSync(path, { recursive: true, force: true });
+      }
+    },
+  };
+}
 
 function bootstrapRecoveryOptions(
   checkpoint: BootstrapCreatedCheckpoint,
@@ -2490,7 +2528,9 @@ test("recover-bootstrap resumes the recorded integration container after read-on
     JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
   );
   const integrationContainerId = resourceManifest.targets[0]!.containerId;
-  const bootstrapContainerId = bootstrapState.targets[0]!.bootstrapContainerId!;
+  assert.ok(integrationContainerId, "expected recorded integration container ID");
+  const bootstrapContainerId = bootstrapState.targets[0]!.bootstrapContainerId;
+  assert.ok(bootstrapContainerId, "expected recorded integration bootstrap container ID");
   const priorMutationCount = checkpoint.docker.mutations.length;
   checkpoint.docker.beforeBootstrapStart = (identity) => {
     if (identity !== bootstrapContainerId) return;
@@ -2572,8 +2612,10 @@ test("repair-bootstrap-start-failure replaces only the recorded failed helper", 
   const originalState = parseBootstrapStateManifest(
     JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
   );
-  const failedId = originalState.targets[0].bootstrapContainerId!;
+  const failedId = originalState.targets[0].bootstrapContainerId;
+  assert.ok(failedId, "expected recorded failed bootstrap container ID");
   const mainId = resourceManifest.targets[0]!.containerId;
+  assert.ok(mainId, "expected recorded integration container ID");
   const mainContainerBefore = checkpoint.docker.containers.get(mainId);
   const networkIdBefore = checkpoint.docker.networks.get(
     resourceManifest.targets[0]!.networkName,
@@ -2785,7 +2827,9 @@ test("repair-bootstrap-start-failure rejects unrecognized failure and resource s
         const manifest = parseProvisionerManifestText(
           readFileSync(join(stateDirectory, "manifest.json"), "utf8"),
         );
-        const main = docker.containers.get(manifest.targets[0]!.containerId)!;
+        const mainId = manifest.targets[0]!.containerId;
+        assert.ok(mainId, "expected recorded integration container ID");
+        const main = docker.containers.get(mainId)!;
         main.State.Running = false;
         main.State.Status = "exited";
       },
@@ -2813,8 +2857,10 @@ test("repair-bootstrap-start-failure rejects unrecognized failure and resource s
     const manifest = parseProvisionerManifestText(
       readFileSync(join(checkpoint.stateDirectory, "manifest.json"), "utf8"),
     );
-    const failedId = state.targets[0].bootstrapContainerId!;
+    const failedId = state.targets[0].bootstrapContainerId;
+    assert.ok(failedId, "expected recorded failed bootstrap container ID");
     const mainId = manifest.targets[0]!.containerId;
+    assert.ok(mainId, "expected recorded integration container ID");
     scenario.mutate(checkpoint, failedId, mainId);
     await assert.rejects(() => repairBootstrapCheckpoint(checkpoint));
     assert.deepEqual(checkpoint.docker.mutations, []);
@@ -2886,11 +2932,7 @@ test("private primary group verification rejects shared or ambiguous identities 
   ].join("\n");
   const cases: Array<{
     label: string;
-    enumeration: () => {
-      nsswitch: string;
-      passwdProviders: Array<{ provider: "files"; output: string }>;
-      groupProviders: Array<{ provider: "files"; output: string }>;
-    };
+    enumeration: () => HostIdentityGroupEnumeration;
   }> = [
     {
       label: "another primary user",
@@ -3254,14 +3296,34 @@ test("repair intent resumes after interruption before and after failed-helper re
   checkpoint.docker.failAt = undefined;
   const resumed = await repairBootstrapCheckpoint(checkpoint);
   assert.equal(resumed.status, "repaired");
+  assert.equal(resumed.historicalCompletion, false);
+  assert.equal(resumed.operationallyAttested, true);
   assert.equal(resumed.failedBootstrapContainerId, failedId);
   assert.deepEqual(
     checkpoint.docker.mutations.slice(0, mutationsAfterFailure.length),
     mutationsAfterFailure,
   );
   const completedMutations = [...checkpoint.docker.mutations];
-  await repairBootstrapCheckpoint(checkpoint);
+  const stateBeforeHistoricalRepeat = readFileSync(
+    join(checkpoint.stateDirectory, "bootstrap-state.json"),
+    "utf8",
+  );
+  const resourceBeforeHistoricalRepeat = readFileSync(
+    join(checkpoint.stateDirectory, "manifest.json"),
+    "utf8",
+  );
+  const repeated = await repairBootstrapCheckpoint(checkpoint);
+  assert.equal(repeated.historicalCompletion, true);
+  assert.equal(repeated.operationallyAttested, false);
   assert.deepEqual(checkpoint.docker.mutations, completedMutations);
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8"),
+    stateBeforeHistoricalRepeat,
+  );
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "manifest.json"), "utf8"),
+    resourceBeforeHistoricalRepeat,
+  );
   assert.deepEqual(checkpoint.docker.startRequests, []);
   assert.deepEqual(checkpoint.docker.execCalls, []);
 
@@ -3526,6 +3588,7 @@ test("metadata-intent recovery resumes metadata repair and rehearsal creation", 
     assert.equal(completed.status, "complete");
     assert.equal(completed.currentStage, undefined);
     assert.ok(completed.targets[1]!.bootstrapSecretMetadataRepairedAt);
+    assert.equal(completed.targets[1]!.bootstrapSecretMetadataVerifiedAt, undefined);
     assert.ok(completed.targets[1]!.bootstrapRehearsalCreateIntentAt);
     for (const [index, root] of checkpoint.secretDirectoryFactory.paths.entries()) {
       assert.deepEqual(
@@ -3536,7 +3599,7 @@ test("metadata-intent recovery resumes metadata repair and rehearsal creation", 
   }
 });
 
-test("rehearsal bootstrap-intent discovers and resumes an unrecorded exact helper", async (t) => {
+test("rehearsal bootstrap-intent resumes after Docker creation before ID persistence", async (t) => {
   const checkpoint = await createBootstrapCreatedCheckpoint();
   t.after(checkpoint.cleanup);
   const initialState = parseBootstrapStateManifest(
@@ -3562,6 +3625,7 @@ test("rehearsal bootstrap-intent discovers and resumes an unrecorded exact helpe
   assert.equal(intentState.uncertain, true);
   assert.equal(intentState.targets[1]!.bootstrapContainerId, undefined);
   assert.ok(intentState.targets[1]!.bootstrapSecretMetadataRepairedAt);
+  assert.equal(intentState.targets[1]!.bootstrapSecretMetadataVerifiedAt, undefined);
   assert.ok(intentState.targets[1]!.bootstrapRehearsalCreateIntentAt);
   const discoveredId = [...checkpoint.docker.bootstrapContainers.keys()][0]!;
   const mutationsBeforeCheck = [...checkpoint.docker.mutations];
@@ -3580,6 +3644,400 @@ test("rehearsal bootstrap-intent discovers and resumes an unrecorded exact helpe
   const completedMutations = [...checkpoint.docker.mutations];
   await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint));
   assert.deepEqual(checkpoint.docker.mutations, completedMutations);
+});
+
+test("rehearsal bootstrap-created recovery admits already-verified metadata and no duplicate helper", async (t) => {
+  const checkpoint = await createBootstrapCreatedCheckpoint();
+  t.after(checkpoint.cleanup);
+  checkpoint.docker.afterMutation = (operation) => {
+    if (operation === "rehearsal:bootstrap-create") {
+      checkpoint.docker.afterMutation = undefined;
+      throw new Error("simulated crash after already-verified rehearsal helper creation");
+    }
+  };
+
+  await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint));
+  const interrupted = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.equal(interrupted.currentStage, "bootstrap-intent");
+  assert.equal(interrupted.failureStage, "bootstrap-intent");
+  assert.equal(interrupted.uncertain, true);
+  assert.equal(interrupted.targets[1]!.bootstrapContainerId, undefined);
+  assert.ok(interrupted.targets[1]!.bootstrapSecretMetadataVerifiedAt);
+  assert.equal(interrupted.targets[1]!.bootstrapSecretMetadataRepairedAt, undefined);
+  assert.ok(interrupted.targets[1]!.bootstrapRehearsalCreateIntentAt);
+  const verifiedAt = interrupted.targets[1]!.bootstrapSecretMetadataVerifiedAt;
+  const createIntentAt = interrupted.targets[1]!.bootstrapRehearsalCreateIntentAt;
+
+  const mutationsBeforeRetry = [...checkpoint.docker.mutations];
+  const preflight = await runCheckBootstrapRecoveryCli(checkpoint);
+  assert.equal(preflight.exitCode, 0, preflight.errors.join("\n"));
+  assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeRetry);
+  const recovered = await recoverBootstrapCheckpoint(checkpoint);
+  assert.equal(recovered.status, "complete");
+  assert.equal(recovered.manifest.targets[1]!.bootstrapSecretMetadataVerifiedAt, verifiedAt);
+  assert.equal(recovered.manifest.targets[1]!.bootstrapSecretMetadataRepairedAt, undefined);
+  assert.equal(recovered.manifest.targets[1]!.bootstrapRehearsalCreateIntentAt, createIntentAt);
+  assert.equal(checkpoint.docker.bootstrapCreatePurposes.filter((purpose) => purpose === "rehearsal").length, 1);
+  const completedMutations = [...checkpoint.docker.mutations];
+  await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint));
+  assert.deepEqual(checkpoint.docker.mutations, completedMutations);
+});
+
+test("rehearsal bootstrap-created checkpoint resumes the persisted helper after durable ID persistence", async (t) => {
+  const checkpoint = await createRehearsalCreatedAfterIntegrationCheckpoint();
+  t.after(checkpoint.cleanup);
+  const interrupted = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.equal(interrupted.status, "partial");
+  assert.equal(interrupted.currentStage, "bootstrap-created");
+  assert.equal(interrupted.failureStage, "bootstrap-created");
+  assert.equal(interrupted.pendingResource?.purpose, "rehearsal");
+  assert.ok(interrupted.targets[1]!.bootstrapContainerId);
+  assert.ok(interrupted.targets[1]!.bootstrapCreatedAt);
+  assert.ok(interrupted.targets[0]!.readyAt);
+  assert.ok(interrupted.targets[0]!.clusterIdentity);
+
+  const rehearsalId = interrupted.targets[1]!.bootstrapContainerId!;
+  const integrationId = interrupted.targets[0]!.containerId;
+  const integrationStartsBeforeRecovery =
+    checkpoint.docker.startRequests.filter((id) => id === integrationId).length;
+  assert.equal(
+    checkpoint.docker.startRequests.includes(rehearsalId),
+    false,
+  );
+  const mutationsBeforePreflight = [...checkpoint.docker.mutations];
+  const preflight = await runCheckBootstrapRecoveryCli(checkpoint);
+  assert.equal(preflight.exitCode, 0, preflight.errors.join("\n"));
+  assert.deepEqual(checkpoint.docker.mutations, mutationsBeforePreflight);
+
+  const recovered = await recoverBootstrapCheckpoint(checkpoint);
+  assert.equal(recovered.status, "complete");
+  assert.equal(recovered.manifest.targets[1]!.bootstrapContainerId, rehearsalId);
+  assert.equal(checkpoint.docker.bootstrapCreatePurposes.filter((purpose) => purpose === "rehearsal").length, 1);
+  assert.equal(
+    checkpoint.docker.startRequests.filter((id) => id === integrationId).length,
+    integrationStartsBeforeRecovery,
+  );
+  assert.equal(checkpoint.docker.startRequests.includes(rehearsalId), true);
+  assert.equal(
+    checkpoint.docker.execCalls.some((args) => args.includes(integrationId)),
+    false,
+  );
+  const completedMutations = [...checkpoint.docker.mutations];
+  await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint));
+  assert.deepEqual(checkpoint.docker.mutations, completedMutations);
+});
+
+test("rehearsal recovery persistence failures do not claim unsuccessful writes as durable", async (t) => {
+  const metadataCheckpoint = await createBootstrapCreatedCheckpoint();
+  t.after(metadataCheckpoint.cleanup);
+  const metadataState = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(metadataCheckpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  const rehearsalDirectory = metadataState.targets[1]!.bootstrapSecretDirectory!;
+  chmodSync(rehearsalDirectory, 0o700);
+  chmodSync(join(rehearsalDirectory, "bootstrap-password"), 0o400);
+  chmodSync(join(rehearsalDirectory, "bootstrap.sql"), 0o400);
+  await assert.rejects(() => recoverBootstrapCheckpoint(metadataCheckpoint, {
+    manifestWriteObserver: (manifest) => {
+      if (manifest.currentStage === "bootstrap-secret-metadata-intent") {
+        throw new Error("simulated metadata-intent persistence failure");
+      }
+    },
+  }));
+  const metadataDurable = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(metadataCheckpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.notEqual(metadataDurable.currentStage, "bootstrap-secret-metadata-intent");
+  assert.equal(metadataDurable.targets[1]!.bootstrapContainerId, undefined);
+  assert.deepEqual(metadataCheckpoint.docker.bootstrapCreatePurposes, []);
+
+  const intentCheckpoint = await createBootstrapCreatedCheckpoint();
+  t.after(intentCheckpoint.cleanup);
+  await assert.rejects(() => recoverBootstrapCheckpoint(intentCheckpoint, {
+    manifestWriteObserver: (manifest) => {
+      if (manifest.currentStage === "bootstrap-intent" &&
+        manifest.pendingResource?.purpose === "rehearsal") {
+        throw new Error("simulated rehearsal creation-intent persistence failure");
+      }
+    },
+  }));
+  const intentDurable = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(intentCheckpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.notEqual(intentDurable.currentStage, "bootstrap-intent");
+  assert.equal(intentDurable.targets[1]!.bootstrapContainerId, undefined);
+  assert.deepEqual(intentCheckpoint.docker.bootstrapCreatePurposes, []);
+});
+
+test("bootstrap-created ID persistence failure preserves retry uniqueness", async (t) => {
+  const stateDirectory = createStateDirectory();
+  t.after(() => rmSync(stateDirectory, { recursive: true, force: true }));
+  const docker = new FakeBootstrapAdapter();
+  const factory = new FakeSecretDirectoryFactory();
+  t.after(() => {
+    for (const path of factory.paths) rmSync(path, { recursive: true, force: true });
+  });
+  await createForTest(docker, createOptions(stateDirectory));
+  await assert.rejects(
+    () => withExactTerminalAuthorization(
+      () => bootstrapPostgresTargets(docker, {
+        environment: safeEnvironment(),
+        stateDirectory,
+        mountInspector: new FakeSecretMountInspector(),
+        secretDirectoryFactory: factory,
+        manifestWriteObserver: (manifest) => {
+          if (
+            manifest.currentStage === "bootstrap-created" &&
+            manifest.pendingResource?.purpose === "rehearsal"
+          ) {
+            throw new Error("simulated rehearsal bootstrap-created ID persistence failure");
+          }
+        },
+      }),
+    ),
+  );
+  const interrupted = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.equal(interrupted.targets[1]!.bootstrapContainerId, undefined);
+  assert.ok(interrupted.pendingResource?.purpose === "rehearsal");
+  assert.equal([...docker.bootstrapContainers.keys()].length, 1);
+  const helperId = [...docker.bootstrapContainers.keys()][0]!;
+
+  const checkpoint = {
+    stateDirectory,
+    docker,
+    secretDirectoryFactory: factory,
+    cleanup: () => {},
+  };
+  const recovered = await recoverBootstrapCheckpoint(checkpoint);
+  assert.equal(recovered.status, "complete");
+  assert.equal(recovered.manifest.targets[1]!.bootstrapContainerId, helperId);
+  assert.equal(docker.bootstrapCreatePurposes.filter((purpose) => purpose === "rehearsal").length, 1);
+});
+
+test("durable rehearsal bootstrap-created checkpoint rejects resource drift", async (t) => {
+  const scenarios: Array<{
+    name: string;
+    mutate: (checkpoint: BootstrapCreatedCheckpoint) => void;
+  }> = [
+    {
+      name: "container identity",
+      mutate: ({ docker, stateDirectory }) => {
+        const manifest = parseProvisionerManifestText(readFileSync(join(stateDirectory, "manifest.json"), "utf8"));
+        const containerId = manifest.targets[1]!.containerId;
+        assert.ok(containerId);
+        const container = docker.containers.get(containerId);
+        assert.ok(container);
+        container.State.Status = "exited";
+        container.State.Running = false;
+      },
+    },
+    {
+      name: "network identity",
+      mutate: ({ docker, stateDirectory }) => {
+        const manifest = parseProvisionerManifestText(readFileSync(join(stateDirectory, "manifest.json"), "utf8"));
+        docker.networks.get(manifest.targets[1]!.networkName)!.Id =
+          "9".repeat(64);
+      },
+    },
+    {
+      name: "network creation timestamp",
+      mutate: ({ docker, stateDirectory }) => {
+        const manifest = parseProvisionerManifestText(readFileSync(join(stateDirectory, "manifest.json"), "utf8"));
+        docker.networks.get(manifest.targets[1]!.networkName)!.Created =
+          "2026-12-12T23:54:00.000Z";
+      },
+    },
+    {
+      name: "volume creation timestamp",
+      mutate: ({ docker, stateDirectory }) => {
+        const manifest = parseProvisionerManifestText(readFileSync(join(stateDirectory, "manifest.json"), "utf8"));
+        docker.volumes.get(manifest.targets[1]!.volumeName)!.CreatedAt =
+          "2026-12-12T23:54:00.000Z";
+      },
+    },
+    {
+      name: "ownership labels",
+      mutate: ({ docker, stateDirectory }) => {
+        const manifest = parseProvisionerManifestText(readFileSync(join(stateDirectory, "manifest.json"), "utf8"));
+        const containerId = manifest.targets[1]!.containerId;
+        assert.ok(containerId);
+        const labels = docker.containers.get(containerId)!.Config.Labels;
+        assert.ok(labels);
+        labels["com.cyberconnect.disposable-postgres.run-id"] = "different-run";
+      },
+    },
+    {
+      name: "container creation timestamp",
+      mutate: ({ docker, stateDirectory }) => {
+        const manifest = parseProvisionerManifestText(readFileSync(join(stateDirectory, "manifest.json"), "utf8"));
+        const containerId = manifest.targets[1]!.containerId;
+        assert.ok(containerId);
+        docker.containers.get(containerId)!.Created =
+          "2026-12-12T23:54:00.000Z";
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const checkpoint = await createRehearsalCreatedAfterIntegrationCheckpoint();
+    t.after(checkpoint.cleanup);
+    const mutationsBeforeDrift = [...checkpoint.docker.mutations];
+    scenario.mutate(checkpoint);
+    await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint));
+    assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeDrift);
+  }
+});
+
+test("rehearsal recovery rejects integration identity drift without mutation", async (t) => {
+  const checkpoint = await createBootstrapCreatedCheckpoint();
+  t.after(checkpoint.cleanup);
+  const state = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.ok(state.targets[0]!.bootstrapContainerId);
+  const manifest = parseProvisionerManifestText(
+    readFileSync(join(checkpoint.stateDirectory, "manifest.json"), "utf8"),
+  );
+  const integrationId = manifest.targets[0]!.containerId;
+  assert.ok(integrationId, "expected recorded integration container ID");
+  const integrationContainer = checkpoint.docker.containers.get(integrationId);
+  assert.ok(integrationContainer, "expected integration Docker container");
+  const integrationLabels = integrationContainer.Config.Labels;
+  assert.ok(integrationLabels, "expected integration Docker labels");
+  integrationLabels[
+    "com.cyberconnect.disposable-postgres.run-id"
+  ] = "different-run";
+  const mutationsBeforeRecovery = [...checkpoint.docker.mutations];
+  await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint));
+  assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeRecovery);
+  assert.equal(checkpoint.docker.startRequests.length, 0);
+  assert.equal(checkpoint.docker.execCalls.length, 0);
+});
+
+test("historical repair reports remain read-only after successful recovery and retirement", async (t) => {
+  const checkpoint = await createBootstrapStartFailureCheckpoint();
+  t.after(checkpoint.cleanup);
+  const completed = await repairBootstrapCheckpoint(checkpoint);
+  assert.equal(completed.historicalCompletion, false);
+  assert.equal(completed.operationallyAttested, true);
+
+  await recoverBootstrapCheckpoint(checkpoint);
+  const stateBeforeRepeat = readFileSync(
+    join(checkpoint.stateDirectory, "bootstrap-state.json"),
+    "utf8",
+  );
+  const resourceBeforeRepeat = readFileSync(
+    join(checkpoint.stateDirectory, "manifest.json"),
+    "utf8",
+  );
+  const mutationsBeforeRepeat = [...checkpoint.docker.mutations];
+  const startRequestsBeforeRepeat = [...checkpoint.docker.startRequests];
+  const execCallsBeforeRepeat = [...checkpoint.docker.execCalls];
+  const historical = await repairBootstrapCheckpoint(checkpoint);
+  assert.equal(historical.historicalCompletion, true);
+  assert.equal(historical.operationallyAttested, false);
+  assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeRepeat);
+  assert.deepEqual(checkpoint.docker.startRequests, startRequestsBeforeRepeat);
+  assert.deepEqual(checkpoint.docker.execCalls, execCallsBeforeRepeat);
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8"),
+    stateBeforeRepeat,
+  );
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "manifest.json"), "utf8"),
+    resourceBeforeRepeat,
+  );
+});
+
+test("historical repair reports reject cross-manifest mismatches without mutation", async (t) => {
+  const scenarios: Array<{
+    name: string;
+    mutate: (checkpoint: BootstrapCreatedCheckpoint) => void;
+  }> = [
+    {
+      name: "run ID mismatch",
+      mutate: ({ stateDirectory }) => {
+        const path = join(stateDirectory, "manifest.json");
+        const resource = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        const targets = resource.targets as Array<Record<string, unknown>>;
+        targets[0]!.runId = "ffffffff-ffff-4fff-8fff-ffffffffffff";
+        writeFileSync(path, `${JSON.stringify(resource, null, 2)}\n`);
+      },
+    },
+    {
+      name: "canonical resource manifest path mismatch",
+      mutate: ({ stateDirectory }) => {
+        const path = join(stateDirectory, "bootstrap-state.json");
+        const state = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        state.resourceManifestPath = "/tmp/different-manifest.json";
+        writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
+      },
+    },
+    {
+      name: "uncertain ownership manifest",
+      mutate: ({ stateDirectory }) => {
+        const path = join(stateDirectory, "bootstrap-state.json");
+        const state = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        state.uncertain = true;
+        writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
+      },
+    },
+    {
+      name: "container identity mismatch",
+      mutate: ({ stateDirectory }) => {
+        const path = join(stateDirectory, "bootstrap-state.json");
+        const state = JSON.parse(readFileSync(path, "utf8")) as {
+          targets: Array<Record<string, unknown>>;
+        };
+        state.targets[0]!.containerId = "9".repeat(64);
+        writeFileSync(path, `${JSON.stringify(state, null, 2)}\n`);
+      },
+    },
+    {
+      name: "network identity mismatch",
+      mutate: ({ stateDirectory }) => {
+        const path = join(stateDirectory, "manifest.json");
+        const resource = JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+        const targets = resource.targets as Array<Record<string, unknown>>;
+        targets[0]!.networkId = "9".repeat(64);
+        writeFileSync(path, `${JSON.stringify(resource, null, 2)}\n`);
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const checkpoint = await createBootstrapStartFailureCheckpoint();
+    t.after(checkpoint.cleanup);
+    await repairBootstrapCheckpoint(checkpoint);
+    const mutationsBeforeMismatch = [...checkpoint.docker.mutations];
+    scenario.mutate(checkpoint);
+    await assert.rejects(() => repairBootstrapCheckpoint(checkpoint));
+    assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeMismatch);
+  }
+});
+
+test("completed repair report is historical and rejects subsequent resource drift", async (t) => {
+  const checkpoint = await createBootstrapStartFailureCheckpoint();
+  t.after(checkpoint.cleanup);
+  const completed = await repairBootstrapCheckpoint(checkpoint);
+  assert.equal(completed.status, "repaired");
+  assert.equal(completed.historicalCompletion, false);
+  assert.equal(completed.operationallyAttested, true);
+
+  const manifest = parseProvisionerManifestText(
+    readFileSync(join(checkpoint.stateDirectory, "manifest.json"), "utf8"),
+  );
+  const integrationId = manifest.targets[0]!.containerId;
+  assert.ok(integrationId, "expected recorded integration container ID");
+  checkpoint.docker.containers.get(integrationId)!.State.Status = "exited";
+  checkpoint.docker.containers.get(integrationId)!.State.Running = false;
+  const mutationsBeforeRepeat = [...checkpoint.docker.mutations];
+  await assert.rejects(() => repairBootstrapCheckpoint(checkpoint));
+  assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeRepeat);
 });
 
 test("repair diagnostics do not expose raw helper logs", async (t) => {
@@ -3675,7 +4133,9 @@ test("recovery preflight diagnostics expose only fixed stage and safe explanatio
         const manifest = parseProvisionerManifestText(
           readFileSync(join(stateDirectory, "manifest.json"), "utf8"),
         );
-        docker.containers.get(manifest.targets[1]!.containerId)!.Config.Labels![
+        const containerId = manifest.targets[1]!.containerId;
+        assert.ok(containerId, "expected recorded rehearsal container ID");
+        docker.containers.get(containerId)!.Config.Labels![
           "com.cyberconnect.disposable-postgres.run-id"
         ] = "different-run";
       },
@@ -4117,8 +4577,20 @@ test("post-start bootstrap inspection validates lifecycle and strict configurati
       mutate: (container) => { container.State.StartedAt = "invalid"; },
     },
     {
+      name: "missing start timestamp",
+      mutate: (container) => { delete container.State.StartedAt; },
+    },
+    {
       name: "zero start timestamp",
       mutate: (container) => { container.State.StartedAt = "0001-01-01T00:00:00Z"; },
+    },
+    {
+      name: "invalid finish timestamp",
+      mutate: (container) => { container.State.FinishedAt = "invalid"; },
+    },
+    {
+      name: "missing finish timestamp",
+      mutate: (container) => { delete container.State.FinishedAt; },
     },
     {
       name: "nonzero finish timestamp",
@@ -4307,7 +4779,9 @@ test("recover-bootstrap rejects persisted and attested resource drift before mut
         const manifest = parseProvisionerManifestText(
           readFileSync(join(stateDirectory, "manifest.json"), "utf8"),
         );
-        const container = docker.containers.get(manifest.targets[0]!.containerId)!;
+        const containerId = manifest.targets[0]!.containerId;
+        assert.ok(containerId, "expected recorded integration container ID");
+        const container = docker.containers.get(containerId)!;
         container.State.Running = true;
         container.State.Status = "running";
         container.State.StartedAt = "2026-12-12T23:54:00.000Z";
@@ -6088,10 +6562,21 @@ test("resume rejects altered, mismatched, missing, unexpected, and unauthorized 
       alter: (stateDirectory) => {
         const path = join(stateDirectory, "manifest.json");
         const manifest = JSON.parse(readFileSync(path, "utf8")) as NonSecretProvisionerManifest;
-        (manifest.targets[0]!.labels as Record<string, string>)[
-          "com.cyberconnect.disposable-postgres.run-id"
-        ] = rehearsalRunId;
-        writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+        const alteredManifest = {
+          ...manifest,
+          targets: manifest.targets.map((target, index) =>
+            index === 0
+              ? {
+                  ...target,
+                  labels: {
+                    ...target.labels,
+                    "com.cyberconnect.disposable-postgres.run-id": rehearsalRunId,
+                  },
+                }
+              : target
+          ),
+        };
+        writeFileSync(path, `${JSON.stringify(alteredManifest, null, 2)}\n`);
       },
     },
     {

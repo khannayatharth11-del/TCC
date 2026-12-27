@@ -391,6 +391,7 @@ export interface BootstrapTargetState {
   readonly bootstrapRepairIntentAt?: string;
   readonly bootstrapRepairCompletedAt?: string;
   readonly bootstrapSecretMetadataRepairedAt?: string;
+  readonly bootstrapSecretMetadataVerifiedAt?: string;
   readonly bootstrapRehearsalCreateIntentAt?: string;
   readonly databaseName: string;
   readonly roleName: string;
@@ -2366,8 +2367,16 @@ function verifyStartedBootstrapContainerInspection(
     throw new Error("Started bootstrap container ID does not match the recorded ID");
   }
   verifyBootstrapContainerInspection(spec, container, image, true);
-  const startedAt = Date.parse(container.State.StartedAt);
-  const finishedAt = Date.parse(container.State.FinishedAt);
+  const startedAtValue = container.State.StartedAt;
+  const finishedAtValue = container.State.FinishedAt;
+  if (
+    typeof startedAtValue !== "string" ||
+    typeof finishedAtValue !== "string"
+  ) {
+    throw new Error("Started bootstrap container failed lifecycle attestation");
+  }
+  const startedAt = Date.parse(startedAtValue);
+  const finishedAt = Date.parse(finishedAtValue);
   if (
     container.State.Status !== "running" ||
     !Number.isFinite(startedAt) ||
@@ -2964,6 +2973,7 @@ export function parseBootstrapStateManifest(
   ) {
     throw new Error("Bootstrap ownership manifest is malformed");
   }
+  const pendingResource = parsePendingResource(value.pendingResource);
   const parsedTargets = value.targets.map((targetValue, index) => {
     if (!isRecord(targetValue)) {
       throw new Error("Bootstrap ownership manifest is malformed");
@@ -2987,6 +2997,7 @@ export function parseBootstrapStateManifest(
       "bootstrapRepairIntentAt",
       "bootstrapRepairCompletedAt",
       "bootstrapSecretMetadataRepairedAt",
+      "bootstrapSecretMetadataVerifiedAt",
       "bootstrapRehearsalCreateIntentAt",
       "secretDirectory",
       "bootstrapSecretDirectory",
@@ -3074,6 +3085,7 @@ export function parseBootstrapStateManifest(
       "bootstrapRepairIntentAt",
       "bootstrapRepairCompletedAt",
       "bootstrapSecretMetadataRepairedAt",
+      "bootstrapSecretMetadataVerifiedAt",
       "bootstrapRehearsalCreateIntentAt",
       "bootstrapStartedAt",
       "databaseInitializedAt",
@@ -3101,12 +3113,11 @@ export function parseBootstrapStateManifest(
     return targetValue as unknown as BootstrapTargetState;
   });
   if (value.status === "partial" && value.currentStage === "bootstrap-retired") {
-    const pending = parsePendingResource(value.pendingResource);
-    const pendingTarget = pending === undefined
+    const pendingTarget = pendingResource === undefined
       ? undefined
-      : parsedTargets.find((target) => target.purpose === pending.purpose);
+      : parsedTargets.find((target) => target.purpose === pendingResource.purpose);
     if (
-      pending?.kind !== "bootstrap-container" ||
+      pendingResource?.kind !== "bootstrap-container" ||
       pendingTarget?.bootstrapRetiredAt === undefined
     ) {
       throw new Error("Partial bootstrap-retired checkpoint is missing its retirement timestamp");
@@ -3128,10 +3139,10 @@ export function parseBootstrapStateManifest(
       value.currentStage === "bootstrap-repair-intent" &&
       value.failureStage === "bootstrap-repair-intent" &&
       value.uncertain === true &&
-      value.pendingResource !== undefined &&
-      (value.pendingResource as PendingProvisioningResource).purpose === "integration" &&
-      (value.pendingResource as PendingProvisioningResource).kind === "bootstrap-container" &&
-      (value.pendingResource as PendingProvisioningResource).name ===
+      pendingResource !== undefined &&
+      pendingResource.purpose === "integration" &&
+      pendingResource.kind === "bootstrap-container" &&
+      pendingResource.name ===
         integrationRepairTarget.bootstrapContainerName &&
       hasCompleteRepairEvidence &&
       integrationRepairTarget.bootstrapRepairCompletedAt === undefined &&
@@ -3194,9 +3205,9 @@ export function parseBootstrapStateManifest(
         value.status !== "partial" ||
         value.failureStage !== "bootstrap-secret-metadata-intent" ||
         value.uncertain !== true ||
-        value.pendingResource?.purpose !== "rehearsal" ||
-        value.pendingResource.kind !== "secret-source" ||
-        value.pendingResource.name !== "bootstrap-secret-metadata" ||
+        pendingResource?.purpose !== "rehearsal" ||
+        pendingResource.kind !== "secret-source" ||
+        pendingResource.name !== "bootstrap-secret-metadata" ||
         integrationState.readyAt === undefined ||
         integrationState.clusterIdentity === undefined ||
         rehearsalState.bootstrapContainerId !== undefined ||
@@ -3214,14 +3225,16 @@ export function parseBootstrapStateManifest(
         rehearsalState.clusterIdentity !== undefined
       ) ||
     value.currentStage === "bootstrap-intent" &&
-      value.pendingResource?.purpose === "rehearsal" &&
-      value.pendingResource.kind === "bootstrap-container" &&
+        pendingResource?.purpose === "rehearsal" &&
+        pendingResource.kind === "bootstrap-container" &&
       (
         rehearsalState.bootstrapSecretMetadataRepairedAt !== undefined ||
+        rehearsalState.bootstrapSecretMetadataVerifiedAt !== undefined ||
         rehearsalState.bootstrapRehearsalCreateIntentAt !== undefined
       ) &&
       (
-        rehearsalState.bootstrapSecretMetadataRepairedAt === undefined ||
+        rehearsalState.bootstrapSecretMetadataRepairedAt === undefined &&
+          rehearsalState.bootstrapSecretMetadataVerifiedAt === undefined ||
         rehearsalState.bootstrapRehearsalCreateIntentAt === undefined ||
         value.uncertain !== true ||
         !(
@@ -3258,9 +3271,26 @@ export function parseBootstrapStateManifest(
     throw new Error("Bootstrap secret metadata repair evidence is malformed");
   }
   if (
+    rehearsalState.bootstrapSecretMetadataVerifiedAt !== undefined &&
+    (
+      rehearsalState.bootstrapSecretMetadataVerifiedAt !==
+        rehearsalState.bootstrapSecretMetadataVerifiedAt.trim() ||
+      !isValidManifestTimestamp(rehearsalState.bootstrapSecretMetadataVerifiedAt)
+    )
+  ) {
+    throw new Error("Bootstrap secret metadata verification evidence is malformed");
+  }
+  if (
+    rehearsalState.bootstrapSecretMetadataRepairedAt !== undefined &&
+    rehearsalState.bootstrapSecretMetadataVerifiedAt !== undefined
+  ) {
+    throw new Error("Contradictory bootstrap secret metadata evidence");
+  }
+  if (
     rehearsalState.bootstrapRehearsalCreateIntentAt !== undefined &&
     (
-      rehearsalState.bootstrapSecretMetadataRepairedAt === undefined ||
+      rehearsalState.bootstrapSecretMetadataRepairedAt === undefined &&
+        rehearsalState.bootstrapSecretMetadataVerifiedAt === undefined ||
       !isValidManifestTimestamp(rehearsalState.bootstrapRehearsalCreateIntentAt)
     )
   ) {
@@ -3293,9 +3323,9 @@ export function parseBootstrapStateManifest(
     ...(value.failureStage === undefined
       ? {}
       : { failureStage: value.failureStage as BootstrapStage }),
-    ...(value.pendingResource === undefined
+    ...(pendingResource === undefined
       ? {}
-      : { pendingResource: parsePendingResource(value.pendingResource) }),
+      : { pendingResource }),
     ...(value.uncertain === undefined ? {} : { uncertain: true }),
     targets: parsedTargets as unknown as BootstrapStateManifest["targets"],
   };
@@ -4684,7 +4714,10 @@ async function validateBootstrapCreatedRecoveryState(
         bootstrapState.currentStage === "bootstrap-intent" &&
         bootstrapState.pendingResource?.purpose === "rehearsal" &&
         bootstrapState.pendingResource.kind === "bootstrap-container" &&
-        bootstrapState.targets[1]!.bootstrapSecretMetadataRepairedAt !== undefined &&
+        (
+          bootstrapState.targets[1]!.bootstrapSecretMetadataRepairedAt !== undefined ||
+          bootstrapState.targets[1]!.bootstrapSecretMetadataVerifiedAt !== undefined
+        ) &&
         bootstrapState.uncertain === true &&
         (
           bootstrapState.status === "creating" &&
@@ -4880,6 +4913,9 @@ async function validateBootstrapCreatedRecoveryState(
             const rehearsalBootstrapIsCreated =
               createdCheckpoint &&
               bootstrapState.pendingResource?.purpose === "rehearsal";
+            const rehearsalMetadataEvidence =
+              bootstrapTarget.bootstrapSecretMetadataRepairedAt !== undefined ||
+              bootstrapTarget.bootstrapSecretMetadataVerifiedAt !== undefined;
             if (
               bootstrapTarget.compatibilityVerifiedAt === undefined ||
               bootstrapTarget.secretDirectory === undefined ||
@@ -4889,13 +4925,14 @@ async function validateBootstrapCreatedRecoveryState(
                 (!rehearsalHasBootstrap ||
                   bootstrapTarget.bootstrapContainerId === undefined ||
                   bootstrapTarget.bootstrapCreatedAt === undefined ||
-                  bootstrapTarget.bootstrapSecretMetadataRepairedAt === undefined ||
+                  !rehearsalMetadataEvidence ||
                   bootstrapTarget.bootstrapRehearsalCreateIntentAt === undefined) ||
               rehearsalBootstrapIntentCheckpoint &&
-                bootstrapTarget.bootstrapRehearsalCreateIntentAt === undefined ||
+                (!rehearsalMetadataEvidence ||
+                  bootstrapTarget.bootstrapRehearsalCreateIntentAt === undefined) ||
               !rehearsalBootstrapIsCreated &&
                 (rehearsalHasBootstrap ||
-                  bootstrapTarget.bootstrapSecretMetadataRepairedAt !== undefined &&
+                  rehearsalMetadataEvidence &&
                     !metadataIntentCheckpoint &&
                     !rehearsalBootstrapIntentCheckpoint) ||
               [
@@ -5089,11 +5126,11 @@ async function prepareBootstrapCreatedRecovery(
         return { bootstrapTarget: target, bootstrapSpec: spec };
       },
     );
-  const integrationBootstrapId = await withBootstrapRecoveryPreflightStage(
+  const bootstrapContainerId = await withBootstrapRecoveryPreflightStage(
     "bootstrap-container-id-validation",
     () => {
       if (bootstrapState.bootstrapContainerId === undefined) {
-        throw new Error("Recorded integration bootstrap container ID is missing");
+        throw new Error("Recorded bootstrap container ID is missing");
       }
       return parseDockerContainerId(bootstrapState.bootstrapContainerId);
     },
@@ -5101,9 +5138,9 @@ async function prepareBootstrapCreatedRecovery(
   const bootstrapContainer = await withBootstrapRecoveryPreflightStage(
     "bootstrap-container-inspection-and-parsing",
     async () => {
-      const inspected = await docker.inspectBootstrapContainer(integrationBootstrapId);
-      if (inspected.Id !== integrationBootstrapId) {
-        throw new Error("Inspected integration bootstrap container ID changed");
+      const inspected = await docker.inspectBootstrapContainer(bootstrapContainerId);
+      if (inspected.Id !== bootstrapContainerId) {
+        throw new Error("Inspected bootstrap container ID changed");
       }
       return inspected;
     },
@@ -5153,11 +5190,23 @@ async function prepareBootstrapCreatedRecovery(
       stage,
       async () => {
         const target = plannedTargetFromManifest(resourceTarget);
+        if (index === 0 && bootstrapTargetIndex === 1) {
+          if (resourceTarget.containerId === undefined) {
+            throw new Error("Persisted integration container ID is missing");
+          }
+          const finalAttestation = await verifyFinalStartedTarget(
+            docker,
+            target,
+            parseDockerContainerId(resourceTarget.containerId),
+          );
+          verifyRecoveredRunningTargetAgainstManifest(finalAttestation, resourceTarget);
+          return;
+        }
         const attestation = await attestRecordedCreatedTarget(
           docker,
           resourceTarget,
           target,
-          index === bootstrapTargetIndex ? [integrationBootstrapId] : [],
+          index === bootstrapTargetIndex ? [bootstrapContainerId] : [],
         );
         if (
           attestation.manifest.networkCreatedAt !== resourceTarget.networkCreatedAt ||
@@ -5312,16 +5361,7 @@ async function prepareBootstrapSecretMetadataRecovery(
             target,
             parseDockerContainerId(resourceTarget.containerId),
           );
-          if (
-            attestation.proof.networkId !== resourceTarget.networkId ||
-            attestation.proof.volumeName !== resourceTarget.volumeName ||
-            new Date(Date.parse(attestation.container.Created)).toISOString() !==
-              resourceTarget.containerCreatedAt ||
-            new Date(Date.parse(attestation.volume.CreatedAt)).toISOString() !==
-              resourceTarget.volumeCreatedAt
-          ) {
-            throw new Error("Recorded integration resources changed during recovery");
-          }
+          verifyRecoveredRunningTargetAgainstManifest(attestation, resourceTarget);
           return;
         }
         const additionalIds = index === 1 && discoveredBootstrapContainerId !== undefined
@@ -5693,6 +5733,8 @@ export interface BootstrapStartFailureRepairReport {
   readonly daemonId: string;
   readonly failedBootstrapContainerId: DockerContainerId;
   readonly replacementBootstrapContainerId: DockerContainerId;
+  readonly historicalCompletion: boolean;
+  readonly operationallyAttested: boolean;
 }
 
 export async function repairBootstrapStartFailure(
@@ -5730,12 +5772,93 @@ async function repairBootstrapStartFailureWithDependencies(
     ) {
       throw new Error("Completed bootstrap repair evidence is inconsistent");
     }
+    const resourceManifest = parseProvisionerManifestText(
+      readProtectedFile(
+        join(stateDirectory, provisionerManifestName),
+        0o600,
+        "Provisioner ownership manifest",
+      ),
+    );
+    if (
+      resourceManifest.status !== "complete" ||
+      resourceManifest.targets[0]!.containerId === undefined
+    ) {
+      throw new Error("Completed bootstrap repair resource evidence is inconsistent");
+    }
+    const resourceTarget = resourceManifest.targets[0]!;
+    if (
+      resourceManifest.uncertain === true ||
+      existingRepairState.uncertain === true ||
+      existingRepairState.resourceManifestPath !==
+        resolve(join(stateDirectory, provisionerManifestName)) ||
+      resourceManifest.status !== "complete" ||
+      existingRepairState.daemonId !== resourceManifest.daemonId ||
+      existingRepairState.postgresImageReference !== resourceManifest.postgresImageReference ||
+      priorRepairTarget.purpose !== "integration" ||
+      priorRepairTarget.runId !== resourceTarget.runId ||
+      priorRepairTarget.containerName !== resourceTarget.containerName ||
+      priorRepairTarget.containerId !== resourceTarget.containerId ||
+      priorRepairTarget.volumeName !== resourceTarget.volumeName ||
+      priorRepairTarget.networkName !== resourceTarget.networkName ||
+      priorRepairTarget.networkAlias !== resourceTarget.networkAlias ||
+      resourceTarget.networkId === undefined ||
+      resourceTarget.volumeCreatedAt === undefined ||
+      resourceTarget.networkCreatedAt === undefined ||
+      resourceTarget.containerCreatedAt === undefined ||
+      priorRepairTarget.bootstrapContainerId !==
+        priorRepairTarget.bootstrapRepairReplacementContainerId ||
+      priorRepairTarget.bootstrapRepairCompletedAt === undefined ||
+      priorRepairTarget.bootstrapRepairIntentAt === undefined ||
+      priorRepairTarget.bootstrapContainerId ===
+        priorRepairTarget.bootstrapRepairFailedContainerId ||
+      priorRepairTarget.bootstrapCreatedAt !==
+        priorRepairTarget.bootstrapRepairCompletedAt ||
+      priorRepairTarget.secretDirectory === undefined ||
+      priorRepairTarget.bootstrapSecretDirectory !==
+        join(priorRepairTarget.secretDirectory, "bootstrap") ||
+      priorRepairTarget.compatibilityVerifiedAt === undefined
+    ) {
+      throw new Error("Completed bootstrap repair cross-manifest evidence is inconsistent");
+    }
+    const daemon = await inspectDockerDaemon(docker, options.environment);
+    if (!daemon.suitable || daemon.daemonId !== existingRepairState.daemonId) {
+      throw new Error("Docker daemon does not match the completed repair identity");
+    }
+    await authorizeExclusiveDaemonControl(existingRepairState.daemonId);
+    const integrationTarget = createPlannedTarget(
+      "integration",
+      parseProvisionerRunId(resourceManifest.targets[0]!.runId),
+    );
+    if (
+      priorRepairTarget.finalStartedAt !== undefined ||
+      priorRepairTarget.finalAttestedAt !== undefined ||
+      priorRepairTarget.readyAt !== undefined
+    ) {
+      const finalAttestation = await verifyFinalStartedTarget(
+        docker,
+        integrationTarget,
+        parseDockerContainerId(resourceManifest.targets[0]!.containerId),
+      );
+      verifyRecoveredRunningTargetAgainstManifest(
+        finalAttestation,
+        resourceTarget,
+      );
+    } else {
+      await attestRecordedCreatedTarget(
+        docker,
+        resourceManifest.targets[0]!,
+        integrationTarget,
+        [priorRepairTarget.bootstrapContainerId],
+      );
+    }
     return {
       command: "repair-bootstrap-start-failure",
       status: "repaired",
       daemonId: existingRepairState.daemonId,
       failedBootstrapContainerId: priorRepairTarget.bootstrapRepairFailedContainerId,
       replacementBootstrapContainerId: priorRepairTarget.bootstrapContainerId,
+      historicalCompletion: true,
+      operationallyAttested: false,
     };
   }
 
@@ -5951,6 +6074,8 @@ async function repairBootstrapStartFailureWithDependencies(
     daemonId: context.daemonId,
     failedBootstrapContainerId: failedContainerId,
     replacementBootstrapContainerId: replacementId,
+    historicalCompletion: false,
+    operationallyAttested: true,
   };
 }
 
@@ -7922,6 +8047,32 @@ function removeBootstrapSecretSource(path: string): void {
   rmSync(safePath, { recursive: true, force: true });
 }
 
+function verifyRecoveredRunningTargetAgainstManifest(
+  attestation: Awaited<ReturnType<typeof verifyFinalStartedTarget>>,
+  manifestTarget: ProvisionerTargetManifest,
+): void {
+  if (
+    manifestTarget.containerId === undefined ||
+    manifestTarget.networkId === undefined ||
+    manifestTarget.networkCreatedAt === undefined ||
+    manifestTarget.volumeCreatedAt === undefined ||
+    manifestTarget.containerCreatedAt === undefined ||
+    attestation.proof.containerId !== manifestTarget.containerId ||
+    attestation.proof.networkId !== manifestTarget.networkId ||
+    attestation.proof.volumeName !== manifestTarget.volumeName ||
+    attestation.container.Id !== manifestTarget.containerId ||
+    attestation.network.Id !== manifestTarget.networkId ||
+    !sameManifestTimestamp(attestation.network.Created, manifestTarget.networkCreatedAt) ||
+    !sameManifestTimestamp(attestation.volume.CreatedAt, manifestTarget.volumeCreatedAt) ||
+    new Date(Date.parse(attestation.container.Created)).toISOString() !==
+      manifestTarget.containerCreatedAt ||
+    attestation.attachedContainerIds.length !== 1 ||
+    attestation.attachedContainerIds[0] !== manifestTarget.containerId
+  ) {
+    throw new Error("Recorded running PostgreSQL resources changed during recovery");
+  }
+}
+
 async function verifyFinalStartedTarget(
   docker: DockerBootstrapAdapter,
   target: PlannedPostgresTarget,
@@ -7931,6 +8082,7 @@ async function verifyFinalStartedTarget(
   readonly container: DockerContainerInspection;
   readonly network: DockerNetworkInspection;
   readonly volume: DockerVolumeInspection;
+  readonly attachedContainerIds: readonly string[];
 }> {
   const [container, image, network, volume, attachedContainerIds] =
     await Promise.all([
@@ -7961,7 +8113,7 @@ async function verifyFinalStartedTarget(
   ) {
     throw new Error("PostgreSQL resource labels do not match persisted ownership state");
   }
-  return { proof, container, network, volume };
+  return { proof, container, network, volume, attachedContainerIds };
 }
 
 async function verifyRecoveredDockerResources(
@@ -8189,6 +8341,131 @@ export function createBootstrapWorkflowTestHarness(
   };
 }
 
+function prepareRehearsalBootstrapMetadataAndIntent(
+  state: BootstrapStateManifest,
+  target: BootstrapTargetState,
+  pendingResource: PendingProvisioningResource,
+  stateStore: BootstrapStateStore,
+  options: BootstrapProvisioningOptions,
+  dependencies: BootstrapWorkflowDependencies,
+  resumeMetadataIntent: boolean,
+  stateRef: { state: BootstrapStateManifest },
+): { readonly state: BootstrapStateManifest; readonly target: BootstrapTargetState } {
+  if (target.bootstrapRehearsalCreateIntentAt !== undefined) {
+    const metadataEvidence = target.bootstrapSecretMetadataRepairedAt !== undefined ||
+      target.bootstrapSecretMetadataVerifiedAt !== undefined;
+    if (!metadataEvidence) {
+      throw new Error("Rehearsal creation intent lacks metadata evidence");
+    }
+    if (
+      target.bootstrapSecretMetadataRepairedAt !== undefined &&
+      target.bootstrapSecretMetadataVerifiedAt !== undefined
+    ) {
+      throw new Error("Contradictory rehearsal metadata evidence");
+    }
+    return { state, target };
+  }
+
+  const bootstrapDirectory = target.bootstrapSecretDirectory;
+  if (bootstrapDirectory === undefined || target.secretDirectory === undefined) {
+    throw new Error("Rehearsal bootstrap secret directory is missing");
+  }
+  const metadata = assertProtectedBootstrapSecretMetadata(
+    bootstrapDirectory,
+    target.secretDirectory,
+    resumeMetadataIntent
+      ? [
+        "supplementary-group",
+        "legacy",
+        "legacy-password-updated",
+        "legacy-files-updated",
+        "group-directory-open",
+        "group-password-updated",
+      ]
+      : ["supplementary-group", "legacy"],
+    dependencies.enumerateHostIdentityGroups,
+  );
+
+  let repairedAt = target.bootstrapSecretMetadataRepairedAt;
+  let verifiedAt = target.bootstrapSecretMetadataVerifiedAt;
+  if (metadata.profile !== "supplementary-group") {
+    if (
+      !resumeMetadataIntent &&
+      !(state.currentStage === "bootstrap-secret-metadata-intent" &&
+        state.failureStage === "bootstrap-secret-metadata-intent" &&
+        state.uncertain === true)
+    ) {
+      const metadataIntent = withBootstrapStateUpdate(state, {
+        status: "partial",
+        currentStage: "bootstrap-secret-metadata-intent",
+        failureStage: "bootstrap-secret-metadata-intent",
+        uncertain: true,
+        pendingResource: {
+          purpose: "rehearsal",
+          kind: "secret-source",
+          name: "bootstrap-secret-metadata",
+        },
+      });
+      stateStore.write(metadataIntent);
+      state = metadataIntent;
+      stateRef.state = metadataIntent;
+    }
+    const accessGid = repairProtectedBootstrapSecretMetadata(
+      target.secretDirectory,
+      bootstrapDirectory,
+      dependencies.enumerateHostIdentityGroups,
+      options.bootstrapSecretMetadataRepairObserver,
+    );
+    if (accessGid !== metadata.gid) {
+      throw new Error("Verified bootstrap secret group changed during metadata repair");
+    }
+    assertProtectedBootstrapSecretMetadata(
+      bootstrapDirectory,
+      target.secretDirectory,
+      ["supplementary-group"],
+      dependencies.enumerateHostIdentityGroups,
+    );
+    repairedAt ??= new Date().toISOString();
+    verifiedAt = undefined;
+  } else if (repairedAt === undefined && verifiedAt === undefined) {
+    if (resumeMetadataIntent) {
+      repairedAt = new Date().toISOString();
+    } else {
+      verifiedAt = new Date().toISOString();
+    }
+  }
+
+  const createIntentAt =
+    target.bootstrapRehearsalCreateIntentAt ?? new Date().toISOString();
+  const rehearsalTargets = state.targets.map((entry) =>
+    entry.purpose === "rehearsal"
+      ? {
+        ...entry,
+        ...(repairedAt === undefined
+          ? { bootstrapSecretMetadataRepairedAt: undefined }
+          : { bootstrapSecretMetadataRepairedAt: repairedAt }),
+        ...(verifiedAt === undefined
+          ? { bootstrapSecretMetadataVerifiedAt: undefined }
+          : { bootstrapSecretMetadataVerifiedAt: verifiedAt }),
+        bootstrapRehearsalCreateIntentAt: createIntentAt,
+      }
+      : entry
+  ) as unknown as BootstrapStateManifest["targets"];
+  const rehearsalIntent = withBootstrapStateUpdate(state, {
+    status: "creating",
+    currentStage: "bootstrap-intent",
+    failureStage: undefined,
+    uncertain: true,
+    pendingResource,
+    targets: rehearsalTargets,
+  });
+  stateStore.write(rehearsalIntent);
+  state = rehearsalIntent;
+  stateRef.state = rehearsalIntent;
+  target = rehearsalIntent.targets.find((entry) => entry.purpose === "rehearsal")!;
+  return { state, target };
+}
+
 async function runBootstrapWorkflow(
   docker: DockerBootstrapAdapter,
   options: BootstrapProvisioningOptions,
@@ -8293,7 +8570,7 @@ async function runBootstrapWorkflow(
         }
         : target
     ) as unknown as BootstrapStateManifest["targets"];
-    state = withBootstrapStateUpdate(state, {
+    const createdCheckpoint = withBootstrapStateUpdate(state, {
       status: "partial",
       currentStage: "bootstrap-created",
       failureStage: "bootstrap-created",
@@ -8301,8 +8578,11 @@ async function runBootstrapWorkflow(
       pendingResource,
       targets,
     });
-    stateStore.write(state);
+    stateStore.write(createdCheckpoint);
+    state = createdCheckpoint;
+    stateRef.state = createdCheckpoint;
   };
+  const stateRef: { state: BootstrapStateManifest } = { state };
   if (recovery === undefined) {
     const images = await verifyImages(docker);
     if (images.some((image) => image.status !== "verified")) {
@@ -8400,10 +8680,11 @@ async function runBootstrapWorkflow(
       secretStore.write(secretState);
     }
 
-    for (const [targetIndex, target] of state.targets.entries()) {
+    for (const [targetIndex, initialTarget] of state.targets.entries()) {
       if (recovery !== undefined && targetIndex < recovery.resumeTargetIndex) {
         continue;
       }
+      let target = initialTarget;
       const plan = plans[targetIndex]!;
       const otherDatabaseName =
         state.targets[targetIndex === 0 ? 1 : 0]!.databaseName;
@@ -8415,81 +8696,19 @@ async function runBootstrapWorkflow(
       const resumeMetadataIntent =
         recovery?.checkpoint === "bootstrap-secret-metadata-intent" &&
         targetIndex === 1;
-      if (
-        recovery !== undefined &&
-        targetIndex === 1 &&
-        (recovery.checkpoint === "bootstrap-created" || resumeMetadataIntent)
-      ) {
-        const bootstrapDirectory = target.bootstrapSecretDirectory!;
-        const metadata = assertProtectedBootstrapSecretMetadata(
-          bootstrapDirectory,
-          target.secretDirectory!,
-          resumeMetadataIntent
-            ? [
-              "supplementary-group",
-              "legacy",
-              "legacy-password-updated",
-              "legacy-files-updated",
-              "group-directory-open",
-              "group-password-updated",
-            ]
-            : ["supplementary-group", "legacy"],
-          dependencies.enumerateHostIdentityGroups,
+      if (targetIndex === 1) {
+        const prepared = prepareRehearsalBootstrapMetadataAndIntent(
+          state,
+          target,
+          pendingBootstrap,
+          stateStore,
+          options,
+          dependencies,
+          resumeMetadataIntent,
+          stateRef,
         );
-        if (resumeMetadataIntent || metadata.profile !== "supplementary-group") {
-          const pendingMetadataRepair: PendingProvisioningResource = {
-            purpose: "rehearsal",
-            kind: "secret-source",
-            name: "bootstrap-secret-metadata",
-          };
-          if (!resumeMetadataIntent) {
-            state = withBootstrapStateUpdate(state, {
-              status: "partial",
-              currentStage: "bootstrap-secret-metadata-intent",
-              failureStage: "bootstrap-secret-metadata-intent",
-              uncertain: true,
-              pendingResource: pendingMetadataRepair,
-            });
-            stateStore.write(state);
-          }
-          const accessGid = repairProtectedBootstrapSecretMetadata(
-            target.secretDirectory!,
-            bootstrapDirectory,
-            dependencies.enumerateHostIdentityGroups,
-            options.bootstrapSecretMetadataRepairObserver,
-          );
-          if (accessGid !== metadata.gid) {
-            throw new Error("Verified bootstrap secret group changed during metadata repair");
-          }
-          assertProtectedBootstrapSecretMetadata(
-            bootstrapDirectory,
-            target.secretDirectory!,
-            ["supplementary-group"],
-            dependencies.enumerateHostIdentityGroups,
-          );
-          const repairedAt =
-            target.bootstrapSecretMetadataRepairedAt ?? new Date().toISOString();
-          const createIntentAt =
-            target.bootstrapRehearsalCreateIntentAt ?? new Date().toISOString();
-          const rehearsalTargets = state.targets.map((entry) =>
-            entry.purpose === "rehearsal"
-              ? {
-                ...entry,
-                bootstrapSecretMetadataRepairedAt: repairedAt,
-                bootstrapRehearsalCreateIntentAt: createIntentAt,
-              }
-              : entry
-          ) as unknown as BootstrapStateManifest["targets"];
-          state = withBootstrapStateUpdate(state, {
-            status: "creating",
-            currentStage: "bootstrap-intent",
-            failureStage: undefined,
-            uncertain: true,
-            pendingResource: pendingBootstrap,
-            targets: rehearsalTargets,
-          });
-          stateStore.write(state);
-        }
+        state = prepared.state;
+        target = prepared.target;
       }
       let bootstrapId: DockerContainerId;
       if (
@@ -8513,7 +8732,10 @@ async function runBootstrapWorkflow(
         const alreadyHasCreateIntent =
           recovery?.checkpoint === "bootstrap-secret-metadata-intent" ||
           recovery?.checkpoint === "rehearsal-bootstrap-intent";
-        if (!alreadyHasCreateIntent) {
+        if (
+          !alreadyHasCreateIntent &&
+          !(targetIndex === 1 && target.bootstrapRehearsalCreateIntentAt !== undefined)
+        ) {
           state = updateBootstrapTarget(state, target.purpose, {
             bootstrapCreatedAt: undefined,
             bootstrapStartedAt: undefined,
@@ -8804,12 +9026,22 @@ async function runBootstrapWorkflow(
       secretState: secretState!,
     };
   } catch (error) {
+    if (
+      stateRef.state.currentStage === "bootstrap-secret-metadata-intent" ||
+      stateRef.state.currentStage === "bootstrap-intent" ||
+      stateRef.state.currentStage === "bootstrap-repair-intent"
+    ) {
+      state = stateRef.state;
+    }
     const stage = state.currentStage ?? "compatibility-intent";
     const uncertain = stage === "bootstrap-secret-metadata-intent" ||
         stage === "bootstrap-repair-intent" ||
         stage === "bootstrap-retirement-intent" ||
         stage === "bootstrap-intent" &&
-          state.targets[1]!.bootstrapSecretMetadataRepairedAt !== undefined &&
+          (
+            state.targets[1]!.bootstrapSecretMetadataRepairedAt !== undefined ||
+            state.targets[1]!.bootstrapSecretMetadataVerifiedAt !== undefined
+          ) &&
           state.targets[1]!.bootstrapRehearsalCreateIntentAt !== undefined
       ? true
       : isUncertainMutationError(error);
