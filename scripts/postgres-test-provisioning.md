@@ -110,11 +110,33 @@ whether the preflight is ready. It does not enter the bootstrap workflow.
 
 Bootstrap password and SQL files use mode `0440` inside a `0710` bootstrap
 directory, with their group set to the provisioner's verified primary GID.
-Bootstrap containers receive exactly that supplementary group; application
-credential permissions and the protected parent directory remain unchanged.
+Bootstrap helpers drop all capabilities and add only `CHOWN`, `SETGID`, and
+`SETUID`: `CHOWN` is required by the pinned entrypoint's observed PGDATA and
+socket-directory ownership pass, while `SETGID` and `SETUID` are required for
+its root-to-`postgres` `gosu` transition. The exact ordered allowlist, exact
+`CapDrop=["ALL"]`, and `no-new-privileges:true` are attested. Final database
+containers use a different, existing contract: creation does not add or drop
+capabilities, does not enable a read-only root filesystem, and does not set
+`no-new-privileges`. Attestation rejects privileged mode and added
+capabilities, but it does not require `CapDrop=["ALL"]`; Docker's default
+capabilities therefore remain available to the final database container.
+This remediation does not change that contract.
 
-For the narrowly supported exited-helper permission failure, the separate
-repair command is:
+The helper's root-only startup wrapper copies the password and SQL files from
+the read-only supplementary-group mount into `/run/postgresql` tmpfs before
+invoking the pinned entrypoint. The password copy is owned by `postgres`, has
+mode `0440`, and uses the verified host primary GID so the initial root
+entrypoint can read it before `gosu`; the SQL copy is owned by `postgres` and
+has mode `0400`. The pinned entrypoint then creates/chowns PGDATA and the
+socket directory and transitions through `gosu`. This avoids depending on the
+host supplementary GID surviving `gosu`; subsequent SQL execution uses
+`docker exec --user postgres` and reads only the private tmpfs copy. The
+host-mounted source files remain read-only and protected. No secret value is
+passed in Docker's create arguments or configuration environment; the pinned
+entrypoint retains its image-defined `POSTGRES_PASSWORD_FILE` handling.
+
+For the narrowly supported legacy bootstrap-password permission failure, the
+separate repair command is:
 
 ```sh
 npm run test:postgres:provision -- repair-bootstrap-start-failure \
@@ -122,15 +144,36 @@ npm run test:postgres:provision -- repair-bootstrap-start-failure \
 ```
 
 This command requires fresh exclusive-daemon authorization and accepts only
-the recorded integration helper with exit code 1, no OOM kill or restart, and
-the exact bootstrap-password permission-denied diagnostic. It re-attests
-ownership, image, security, mount, main-container, network, volume, and secret
-metadata before persisting a repair-intent checkpoint. It removes only that
-helper ID, corrects the protected bootstrap-file metadata, and creates and
-attests a replacement helper. The replacement remains unstarted; the command
-does not execute SQL or modify the main container, network, or volume. An
-interrupted repair-intent checkpoint is fail-closed and is not automatically
-retried.
+the recorded integration helper with exit code 1, no OOM kill or restart, the
+exact legacy helper configuration, and the exact bootstrap-password
+permission-denied diagnostic. It re-attests ownership, image, security, mount,
+main-container, network, volume, and secret metadata before persisting a
+repair-intent checkpoint. It removes only that helper ID, corrects the
+protected bootstrap-file metadata, and creates and attests a replacement
+helper. The replacement remains unstarted; the command does not execute SQL
+or modify the main container, network, or volume. An interrupted
+repair-intent checkpoint is fail-closed and is not automatically retried.
+
+The previously observed `chown: changing ownership of
+'/var/lib/postgresql/18/docker': Operation not permitted` failure is a
+different condition and is deliberately not accepted by that repair command.
+The one-line diagnostic, Docker volume metadata, and the persisted bootstrap
+checkpoint cannot establish that the volume is empty or that initialization
+never began. The command therefore rejects this signature before writing an
+intent, changing secret metadata, or mutating Docker resources. Do not reuse
+or remove that target automatically. A separately authorized fresh-target
+approach must use a new private state directory and fresh run IDs, with newly
+created isolated volumes; preserve the failed target and its manifests for
+independent investigation. Do not treat a fresh-target run as recovery or
+evidence that the old volume was empty.
+
+The mocked compatibility and rejection coverage is in
+`scripts/postgres-test-provisioner.test.ts`. Before any separately authorized
+live attempt, verify the exact pinned image and entrypoint on the approved Linux host, inspect the
+resulting helper's exact capability configuration, and verify final-container
+configuration against the current non-privileged/no-added-capabilities
+contract. This implementation has not run live Docker or PostgreSQL
+verification.
 
 The bootstrap command performs fresh daemon inspection and the same internal
 interactive `EXCLUSIVE CONTROL` authorization gate. It does not accept a

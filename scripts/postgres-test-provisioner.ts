@@ -50,6 +50,57 @@ const postgresDataDirectory = "/var/lib/postgresql/18/docker";
 const postgresVolumeDirectory = "/var/lib/postgresql";
 const postgresEntrypoint = ["docker-entrypoint.sh"];
 const postgresCommand = ["postgres"];
+const bootstrapCapabilities = ["CHOWN", "SETGID", "SETUID"] as const;
+const bootstrapPasswordTmpfsPath = "/run/postgresql/.bootstrap-password";
+const bootstrapSqlTmpfsPath = "/run/postgresql/.bootstrap.sql";
+export function createBootstrapEntrypointCommand(secretAccessGid: number): string {
+  if (
+    !Number.isSafeInteger(secretAccessGid) ||
+    secretAccessGid < 0 ||
+    secretAccessGid > 0xffff_ffff
+  ) {
+    throw new Error("Bootstrap secret access group is malformed");
+  }
+  return [
+    "set -Eeuo pipefail",
+    "umask 077",
+    "password_source=/run/secrets/postgres/bootstrap-password",
+    "sql_source=/run/secrets/postgres/bootstrap.sql",
+    `password_path=${bootstrapPasswordTmpfsPath}`,
+    `sql_path=${bootstrapSqlTmpfsPath}`,
+    "password_created=0",
+    "sql_created=0",
+    "cleanup() {",
+    "  status=$?",
+    "  trap - EXIT",
+    '  if [ "$password_created" = 1 ]; then rm -- "$password_path" || status=1; fi',
+    '  if [ "$sql_created" = 1 ]; then rm -- "$sql_path" || status=1; fi',
+    '  exit "$status"',
+    "}",
+    "trap cleanup EXIT",
+    'if [ -L /run/postgresql ] || [ ! -d /run/postgresql ]; then printf "bootstrap tmpfs is unavailable\\n" >&2; exit 1; fi',
+    'if [ -L "$password_source" ] || [ ! -f "$password_source" ] || [ -L "$sql_source" ] || [ ! -f "$sql_source" ]; then printf "bootstrap source files are unsafe\\n" >&2; exit 1; fi',
+    'if [ -e "$password_path" ] || [ -L "$password_path" ] || [ -e "$sql_path" ] || [ -L "$sql_path" ]; then printf "bootstrap staging destination already exists\\n" >&2; exit 1; fi',
+    "set -o noclobber",
+    ': > "$password_path"',
+    "password_created=1",
+    ': > "$sql_path"',
+    "sql_created=1",
+    "set +o noclobber",
+    'if [ -L "$password_path" ] || [ ! -f "$password_path" ] || [ -L "$sql_path" ] || [ ! -f "$sql_path" ]; then printf "bootstrap staging files are unsafe\\n" >&2; exit 1; fi',
+    'cat -- "$password_source" > "$password_path"',
+    'cat -- "$sql_source" > "$sql_path"',
+    'chmod 0440 -- "$password_path"',
+    'chmod 0400 -- "$sql_path"',
+    `chown "postgres:${secretAccessGid}" -- "$password_path"`,
+    "chown postgres:postgres -- \"$sql_path\"",
+    `export POSTGRES_PASSWORD_FILE="$password_path"`,
+    "umask 022",
+    "exec /usr/local/bin/docker-entrypoint.sh postgres",
+  ].join("\n");
+}
+const failedBootstrapChownDiagnostic =
+  "chown: changing ownership of '/var/lib/postgresql/18/docker': Operation not permitted";
 const expectedPostgresDigest = APPROVED_POSTGRES_IMAGE_DIGEST;
 const expectedNodeDigest = APPROVED_POSTGRES_RUNNER_IMAGE_DIGEST;
 const postgresImageReference =
@@ -1547,9 +1598,18 @@ export class DockerCommandAdapter implements DockerBootstrapAdapter {
       "2",
       "--group-add",
       String(spec.secretAccessGid),
+      "--cap-add",
+      bootstrapCapabilities[0],
+      "--cap-add",
+      bootstrapCapabilities[1],
+      "--cap-add",
+      bootstrapCapabilities[2],
+      "--entrypoint",
+      "/bin/bash",
       ...labelArguments(spec.labels),
       postgresImageReference,
-      "postgres",
+      "-ec",
+      createBootstrapEntrypointCommand(spec.secretAccessGid),
     ])).trim();
   }
 
@@ -1617,6 +1677,8 @@ export class DockerCommandAdapter implements DockerBootstrapAdapter {
   ): Promise<string> {
     return this.execute([
       "exec",
+      "--user",
+      "postgres",
       parseDockerContainerId(identity),
       ...args,
     ]);
@@ -2160,11 +2222,44 @@ function sameArguments(actual: string[] | null, expected: readonly string[]): bo
     actual.every((value, index) => value === expected[index]);
 }
 
+function hasExactBootstrapCapabilities(actual: string[] | null): boolean {
+  if (actual === null || actual.length !== bootstrapCapabilities.length) {
+    return false;
+  }
+  const normalized: string[] = [];
+  for (const capability of actual) {
+    if (!/^(?:CAP_)?(?:CHOWN|SETGID|SETUID)$/.test(capability)) {
+      return false;
+    }
+    normalized.push(capability.startsWith("CAP_")
+      ? capability.slice("CAP_".length)
+      : capability);
+  }
+  return new Set(normalized).size === bootstrapCapabilities.length &&
+    bootstrapCapabilities.every((capability) => normalized.includes(capability));
+}
+
 export function verifyPostgresImage(image: DockerImageInspection): void {
   assertPostgresImageConfiguration(image);
 }
 
 export function verifyPostgresPasswordFileEntrypoint(script: string): void {
+  const lines = script.split(/\r?\n/);
+  const lineIndex = (pattern: RegExp): number => {
+    const matches = lines.flatMap((line, index) =>
+      pattern.test(line) ? [index] : []
+    );
+    return matches.length === 1 ? matches[0]! : -1;
+  };
+  const pgdataOwnership = lineIndex(
+    /^[\t ]*find "\$PGDATA" \\! -user postgres -exec chown postgres '\{\}' \+[\t ]*$/,
+  );
+  const socketOwnership = lineIndex(
+    /^[\t ]*find \/run\/postgresql \\! -user postgres -exec chown postgres '\{\}' \+[\t ]*$/,
+  );
+  const privilegeTransition = lineIndex(
+    /^[\t ]*exec gosu postgres "\$BASH_SOURCE" "\$@"[\t ]*$/,
+  );
   if (
     script.length === 0 ||
     script.length > dockerMaxBufferBytes ||
@@ -2174,9 +2269,12 @@ export function verifyPostgresPasswordFileEntrypoint(script: string): void {
     !script.includes('if [ "${!var:-}" ] && [ "${!fileVar:-}" ]') ||
     !script.includes('val="$(< "${!fileVar}")"') ||
     !script.includes('export "$var"="$val"') ||
-    !script.includes('unset "$fileVar"')
+    !script.includes('unset "$fileVar"') ||
+    pgdataOwnership < 0 ||
+    socketOwnership <= pgdataOwnership ||
+    privilegeTransition <= socketOwnership
   ) {
-    throw new Error("Pinned PostgreSQL entrypoint does not implement safe POSTGRES_PASSWORD_FILE handling");
+    throw new Error("Pinned PostgreSQL entrypoint does not implement safe POSTGRES_PASSWORD_FILE or ownership behavior");
   }
 }
 
@@ -2233,32 +2331,49 @@ function verifyBootstrapContainerConfiguration(
   spec: BootstrapContainerSpec,
   container: DockerContainerInspection,
   image: DockerImageInspection,
-  expectedGroupAdd: readonly string[] = [String(spec.secretAccessGid)],
+  profile: "current" | "legacy-password-permission-repair-no-groups" = "current",
 ): void {
   const containerId = parseDockerContainerId(container.Id);
   const actualGroupAdd = container.HostConfig.GroupAdd;
+  const expectedGroupAdd = profile === "current"
+    ? [String(spec.secretAccessGid)]
+    : [];
   const groupAddMatches = expectedGroupAdd.length === 0
     ? actualGroupAdd === undefined || actualGroupAdd === null ||
       actualGroupAdd.length === 0
     : actualGroupAdd !== undefined && actualGroupAdd !== null &&
       actualGroupAdd.length === expectedGroupAdd.length &&
       actualGroupAdd.every((group, index) => group === expectedGroupAdd[index]);
+  const legacyPasswordRepairProfile =
+    profile === "legacy-password-permission-repair-no-groups";
+  const expectedEntrypoint = legacyPasswordRepairProfile
+    ? postgresEntrypoint
+    : ["/bin/bash"];
+  const expectedCommand = legacyPasswordRepairProfile
+    ? postgresCommand
+    : ["-ec", createBootstrapEntrypointCommand(spec.secretAccessGid)];
+  const actualCapAdd = container.HostConfig.CapAdd;
+  const capAddMatches = legacyPasswordRepairProfile
+    ? actualCapAdd === null || actualCapAdd.length === 0
+    : hasExactBootstrapCapabilities(actualCapAdd);
   if (
     containerId !== container.Id.toLowerCase() ||
     container.Name !== `/${spec.containerName}` ||
     container.Image !== image.Id ||
     container.Config.Image !== postgresImageReference ||
-    !sameArguments(container.Config.Entrypoint, postgresEntrypoint) ||
-    !sameArguments(container.Config.Cmd, postgresCommand) ||
+    !sameArguments(container.Config.Entrypoint, expectedEntrypoint) ||
+    !sameArguments(container.Config.Cmd, expectedCommand) ||
+    container.Config.User !== undefined && container.Config.User !== "" ||
     container.Config.Labels === null ||
     !hasExactRecordValues(container.Config.Labels, spec.labels) ||
     container.HostConfig.NetworkMode !== "none" ||
     container.HostConfig.Privileged ||
     container.HostConfig.ReadonlyRootfs !== true ||
-    container.HostConfig.CapAdd !== null &&
-      container.HostConfig.CapAdd.length !== 0 ||
-    container.HostConfig.CapDrop?.includes("ALL") !== true ||
-    container.HostConfig.SecurityOpt?.includes("no-new-privileges:true") !== true ||
+    !capAddMatches ||
+    container.HostConfig.CapDrop?.length !== 1 ||
+    container.HostConfig.CapDrop[0] !== "ALL" ||
+    container.HostConfig.SecurityOpt?.length !== 1 ||
+    container.HostConfig.SecurityOpt[0] !== "no-new-privileges:true" ||
     container.HostConfig.Devices === null ||
     container.HostConfig.Devices.length !== 0 ||
     container.HostConfig.DeviceRequests !== null &&
@@ -4599,7 +4714,7 @@ type BootstrapRecoveryPreflightStage =
   | "strict-bootstrap-container-configuration-verification"
   | "never-started-lifecycle-verification"
   | "failed-bootstrap-lifecycle-verification"
-  | "known-bootstrap-password-permission-failure-verification"
+  | "supported-bootstrap-failure-signature-verification"
   | "bootstrap-repair-container-discovery";
 
 const bootstrapRecoveryPreflightExplanations: Record<
@@ -4638,8 +4753,8 @@ const bootstrapRecoveryPreflightExplanations: Record<
     "Integration bootstrap container lifecycle is not safely unstarted.",
   "failed-bootstrap-lifecycle-verification":
     "Integration bootstrap helper did not match the supported failed-start state.",
-  "known-bootstrap-password-permission-failure-verification":
-    "Integration bootstrap helper failure did not match the supported permission error.",
+  "supported-bootstrap-failure-signature-verification":
+    "Integration bootstrap helper failure is unsupported or cannot be safely resumed.",
   "bootstrap-repair-container-discovery":
     "Bootstrap repair found missing, duplicate, or conflicting helper containers.",
 };
@@ -5476,6 +5591,11 @@ function isKnownBootstrapPasswordPermissionFailure(logs: string): boolean {
   );
 }
 
+function isKnownBootstrapChownFailure(logs: string): boolean {
+  return logs.split(/\r?\n/).filter((line) => line.length > 0).join("\n") ===
+    failedBootstrapChownDiagnostic;
+}
+
 async function prepareBootstrapStartFailureRepair(
   docker: DockerBootstrapAdapter,
   options: BootstrapProvisioningOptions,
@@ -5629,7 +5749,7 @@ async function prepareBootstrapStartFailureRepair(
         spec,
         failedContainer!,
         postgresImage,
-        [],
+        "legacy-password-permission-repair-no-groups",
       ),
     );
     await withBootstrapRecoveryPreflightStage(
@@ -5641,11 +5761,16 @@ async function prepareBootstrapStartFailureRepair(
       },
     );
     await withBootstrapRecoveryPreflightStage(
-      "known-bootstrap-password-permission-failure-verification",
+      "supported-bootstrap-failure-signature-verification",
       async () => {
         const logs = await docker.readBootstrapContainerLogs(failedContainerId);
+        if (isKnownBootstrapChownFailure(logs)) {
+          throw new Error(
+            "PGDATA ownership failure cannot be safely resumed because volume contents cannot be independently attested; use a separately authorized fresh target",
+          );
+        }
         if (!isKnownBootstrapPasswordPermissionFailure(logs)) {
-          throw new Error("Bootstrap helper failure is not the supported permission error");
+          throw new Error("Bootstrap helper failure is unsupported");
         }
       },
     );
@@ -8849,7 +8974,7 @@ async function runBootstrapWorkflow(
         "-d",
         "postgres",
         "-f",
-        "/run/secrets/postgres/bootstrap.sql",
+        bootstrapSqlTmpfsPath,
       ]);
       state = updateBootstrapTarget(state, target.purpose, {
         databaseInitializedAt: new Date().toISOString(),

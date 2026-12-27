@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn, type SpawnOptions } from "node:child_process";
+import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import {
   chmodSync,
   lstatSync,
@@ -61,6 +61,7 @@ import {
   resumePostgresResources,
   verifyPostgresPasswordFileEntrypoint,
   verifyBootstrapContainerInspection,
+  createBootstrapEntrypointCommand,
   parseDatabaseInitializationVerification,
   verifyDatabaseInitialization,
   verifyBootstrapRetirement,
@@ -107,6 +108,8 @@ const postgresEnvironment = [
   "PG_VERSION=18.7",
   `PGDATA=/var/lib/postgresql/18/docker`,
 ];
+const bootstrapPasswordTmpfsPath = "/run/postgresql/.bootstrap-password";
+const bootstrapSqlTmpfsPath = "/run/postgresql/.bootstrap.sql";
 
 function postgresImage(
   overrides: Partial<DockerImageInspection> = {},
@@ -464,8 +467,17 @@ const compatibleEntrypointScript = `
     export "$var"="$val"
     unset "$fileVar"
   }
+  docker_create_db_directories() {
+    find "$PGDATA" \\! -user postgres -exec chown postgres '{}' +
+    find /run/postgresql \\! -user postgres -exec chown postgres '{}' +
+  }
+  exec gosu postgres "$BASH_SOURCE" "$@"
   file_env 'POSTGRES_PASSWORD'
   `;
+
+const actualPgdataOwnershipLine = String.raw`find "$PGDATA" \! -user postgres -exec chown postgres '{}' +`;
+const actualSocketOwnershipLine = String.raw`find /run/postgresql \! -user postgres -exec chown postgres '{}' +`;
+const actualPrivilegeTransitionLine = String.raw`exec gosu postgres "$BASH_SOURCE" "$@"`;
 
 class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapAdapter {
     readonly bootstrapContainers = new Map<string, DockerContainerInspection>();
@@ -536,8 +548,8 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
         },
         Config: {
           Image: postgresReference,
-          Entrypoint: ["docker-entrypoint.sh"],
-          Cmd: ["postgres"],
+          Entrypoint: ["/bin/bash"],
+          Cmd: ["-ec", createBootstrapEntrypointCommand(spec.secretAccessGid)],
           Env: [
             ...postgresEnvironment,
             "POSTGRES_PASSWORD_FILE=/run/secrets/postgres/bootstrap-password",
@@ -564,7 +576,7 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
           Devices: [],
           DeviceRequests: null,
           DeviceCgroupRules: null,
-          CapAdd: null,
+          CapAdd: ["CHOWN", "SETGID", "SETUID"],
           CapDrop: ["ALL"],
           GroupAdd: [String(spec.secretAccessGid)],
           Privileged: false,
@@ -1048,7 +1060,10 @@ async function createBootstrapStartFailureCheckpoint() {
   );
   const failedContainerId = state.targets[0].bootstrapContainerId!;
   const failedContainer = checkpoint.docker.bootstrapContainers.get(failedContainerId)!;
-  failedContainer.HostConfig.GroupAdd = [];
+  failedContainer.Config.Entrypoint = ["docker-entrypoint.sh"];
+  failedContainer.Config.Cmd = ["postgres"];
+  failedContainer.HostConfig.CapAdd = null;
+  failedContainer.HostConfig.GroupAdd = undefined;
   failedContainer.State.Running = false;
   failedContainer.State.Status = "exited";
   failedContainer.State.StartedAt = "2026-01-01T00:00:00.000Z";
@@ -1745,6 +1760,9 @@ test("wrong image digest and architecture are rejected", () => {
 });
 
 test("exact image entrypoint compatibility requires safe password file handling", () => {
+  assert.ok(compatibleEntrypointScript.includes(actualPgdataOwnershipLine));
+  assert.ok(compatibleEntrypointScript.includes(actualSocketOwnershipLine));
+  assert.ok(compatibleEntrypointScript.includes(actualPrivilegeTransitionLine));
   assert.doesNotThrow(() =>
     verifyPostgresPasswordFileEntrypoint(compatibleEntrypointScript)
   );
@@ -1758,6 +1776,69 @@ test("exact image entrypoint compatibility requires safe password file handling"
     () => verifyPostgresPasswordFileEntrypoint("file_env 'POSTGRES_PASSWORD'"),
     /POSTGRES_PASSWORD_FILE/,
   );
+  assert.throws(
+    () => verifyPostgresPasswordFileEntrypoint(
+      compatibleEntrypointScript.replace("exec gosu postgres", "exec gosu root"),
+    ),
+    /POSTGRES_PASSWORD_FILE or ownership behavior/,
+  );
+});
+
+test("pinned entrypoint compatibility rejects missing, altered, reordered, and commented ownership operations", () => {
+  const swap = (script: string, first: string, second: string): string =>
+    script.replace(first, "__SWAP_REQUIRED_LINE__")
+      .replace(second, first)
+      .replace("__SWAP_REQUIRED_LINE__", second);
+  const cases: Array<{ name: string; script: string }> = [
+    {
+      name: "missing PGDATA ownership operation",
+      script: compatibleEntrypointScript.replace(actualPgdataOwnershipLine, ""),
+    },
+    {
+      name: "missing socket ownership operation",
+      script: compatibleEntrypointScript.replace(actualSocketOwnershipLine, ""),
+    },
+    {
+      name: "incorrect PGDATA ownership target",
+      script: compatibleEntrypointScript.replace(
+        actualPgdataOwnershipLine,
+        String.raw`find "$PGDATA" \! -user postgres -exec chown root '{}' +`,
+      ),
+    },
+    {
+      name: "missing privilege transition",
+      script: compatibleEntrypointScript.replace(actualPrivilegeTransitionLine, ""),
+    },
+    {
+      name: "incorrect privilege transition user",
+      script: compatibleEntrypointScript.replace(
+        actualPrivilegeTransitionLine,
+        actualPrivilegeTransitionLine.replace("gosu postgres", "gosu root"),
+      ),
+    },
+    {
+      name: "unsafe ownership operation ordering",
+      script: swap(
+        compatibleEntrypointScript,
+        actualPgdataOwnershipLine,
+        actualSocketOwnershipLine,
+      ),
+    },
+    {
+      name: "commented-out required operations",
+      script: compatibleEntrypointScript
+        .replace(actualPgdataOwnershipLine, `# ${actualPgdataOwnershipLine}`)
+        .replace(actualSocketOwnershipLine, `# ${actualSocketOwnershipLine}`)
+        .replace(actualPrivilegeTransitionLine, `# ${actualPrivilegeTransitionLine}`),
+    },
+  ];
+  for (const scenario of cases) {
+    assert.throws(
+      () => verifyPostgresPasswordFileEntrypoint(scenario.script),
+      /POSTGRES_PASSWORD_FILE or ownership behavior/,
+      scenario.name,
+    );
+  }
 });
 
 test("secret directory factory creates protected directories under the canonical approved parent", async (t) => {
@@ -1974,7 +2055,7 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
   })));
 });
 
-test("bootstrap container validator accepts Docker's isolated none-network shape and rejects unsafe drift", async () => {
+test("bootstrap attestation enforces the exact capability allowlist and stages secrets before gosu", async () => {
   const target = makePlannedPostgresTargets(fixtureRunIds())[0];
   const secretDirectory = join(tmpdir(), "cyberconnect-bootstrap-test");
   const spec: BootstrapContainerSpec = {
@@ -2001,6 +2082,50 @@ test("bootstrap container validator accepts Docker's isolated none-network shape
   assert.doesNotThrow(() =>
     verifyBootstrapContainerInspection(spec, container, postgresImage())
   );
+  const startupCommand = container.Config.Cmd?.[1] ?? "";
+  const passwordStagingIndex = startupCommand.indexOf(
+    "/run/secrets/postgres/bootstrap-password",
+  );
+  const sqlStagingIndex = startupCommand.indexOf("/run/secrets/postgres/bootstrap.sql");
+  const privilegeTransitionIndex = startupCommand.indexOf(
+    "exec /usr/local/bin/docker-entrypoint.sh postgres",
+  );
+  const passwordModeIndex = startupCommand.indexOf(
+    'chmod 0440 -- "$password_path"',
+  );
+  const passwordOwnershipIndex = startupCommand.indexOf(
+    `chown "postgres:${spec.secretAccessGid}" -- "$password_path"`,
+  );
+  const sqlModeIndex = startupCommand.indexOf('chmod 0400 -- "$sql_path"');
+  const sqlOwnershipIndex = startupCommand.indexOf(
+    'chown postgres:postgres -- "$sql_path"',
+  );
+  const entrypointUmaskIndex = startupCommand.indexOf("umask 022");
+  assert.ok(passwordStagingIndex >= 0);
+  assert.ok(sqlStagingIndex > passwordStagingIndex);
+  assert.ok(privilegeTransitionIndex > sqlStagingIndex);
+  assert.ok(startupCommand.indexOf("umask 077") < passwordModeIndex);
+  assert.ok(
+    startupCommand.indexOf("umask 077") <
+      startupCommand.indexOf(': > "$password_path"'),
+  );
+  assert.ok(passwordModeIndex < entrypointUmaskIndex);
+  assert.ok(sqlOwnershipIndex < entrypointUmaskIndex);
+  assert.ok(entrypointUmaskIndex < privilegeTransitionIndex);
+  assert.ok(passwordModeIndex < passwordOwnershipIndex);
+  assert.ok(sqlModeIndex < sqlOwnershipIndex);
+  assert.ok(passwordOwnershipIndex < privilegeTransitionIndex);
+  assert.ok(sqlOwnershipIndex < privilegeTransitionIndex);
+  assert.match(startupCommand, /set -o noclobber/);
+  assert.match(startupCommand, /umask 022\nexec \/usr\/local\/bin\/docker-entrypoint\.sh postgres$/);
+  assert.match(startupCommand, /if \[ -L "\$password_source" \]/);
+  assert.match(startupCommand, /if \[ -L "\$password_path" \]/);
+  assert.match(startupCommand, /trap cleanup EXIT/);
+  assert.doesNotMatch(startupCommand, /install -o|set -x/);
+  const shellSyntax = spawnSync("bash", ["-n", "-c", startupCommand], {
+    encoding: "utf8",
+  });
+  assert.equal(shellSyntax.status, 0, shellSyntax.stderr);
   const commandCalls: string[][] = [];
   class FixtureDockerCommandAdapter extends DockerCommandAdapter {
     protected override verifiedBootstrapGroupId(): number {
@@ -2023,9 +2148,28 @@ test("bootstrap container validator accepts Docker's isolated none-network shape
   const groupAddIndex = createArgs.indexOf("--group-add");
   assert.ok(groupAddIndex >= 0);
   assert.equal(createArgs[groupAddIndex + 1], String(spec.secretAccessGid));
+  const capAddArguments: string[] = [];
+  for (let index = 0; index < createArgs.length; index += 1) {
+    if (createArgs[index] === "--cap-add") {
+      capAddArguments.push(createArgs[index + 1] ?? "");
+    }
+  }
+  assert.deepEqual(capAddArguments, ["CHOWN", "SETGID", "SETUID"]);
+  assert.equal(createArgs[createArgs.indexOf("--cap-drop") + 1], "ALL");
+  assert.equal(createArgs[createArgs.indexOf("--entrypoint") + 1], "/bin/bash");
   const recordedLogId = parseDockerContainerId("d".repeat(64));
   await commandAdapter.readBootstrapContainerLogs(recordedLogId);
   assert.deepEqual(commandCalls[1], ["logs", "--tail", "20", recordedLogId]);
+  await commandAdapter.execContainer(recordedLogId, ["psql", "-f", bootstrapSqlTmpfsPath]);
+  assert.deepEqual(commandCalls[2], [
+    "exec",
+    "--user",
+    "postgres",
+    recordedLogId,
+    "psql",
+    "-f",
+    bootstrapSqlTmpfsPath,
+  ]);
 
   const cloneContainer = (): DockerContainerInspection => {
     const networks = container.NetworkSettings.Networks;
@@ -2055,12 +2199,49 @@ test("bootstrap container validator accepts Docker's isolated none-network shape
   emptyGrantArrays.HostConfig.CapAdd = [];
   emptyGrantArrays.HostConfig.DeviceRequests = [];
   emptyGrantArrays.HostConfig.DeviceCgroupRules = [];
+  assert.throws(
+    () => verifyBootstrapContainerInspection(spec, emptyGrantArrays, postgresImage()),
+    /strict configuration attestation/,
+  );
+  const exactCapabilities = cloneContainer();
+  assert.deepEqual(exactCapabilities.HostConfig.CapAdd, ["CHOWN", "SETGID", "SETUID"]);
   assert.doesNotThrow(() =>
-    verifyBootstrapContainerInspection(spec, emptyGrantArrays, postgresImage())
+    verifyBootstrapContainerInspection(spec, exactCapabilities, postgresImage())
+  );
+  const dockerReportedCapabilities = cloneContainer();
+  dockerReportedCapabilities.HostConfig.CapAdd = [
+    "CAP_CHOWN",
+    "CAP_SETGID",
+    "CAP_SETUID",
+  ];
+  assert.doesNotThrow(() =>
+    verifyBootstrapContainerInspection(spec, dockerReportedCapabilities, postgresImage())
   );
 
   assertRejected((candidate) => { candidate.HostConfig.NetworkMode = "bridge"; });
   assertRejected((candidate) => { candidate.HostConfig.CapAdd = ["NET_RAW"]; });
+  assertRejected((candidate) => { candidate.HostConfig.CapAdd = ["CHOWN", "SETUID"]; });
+  assertRejected((candidate) => {
+    candidate.HostConfig.CapAdd = ["CHOWN", "SETGID", "SETUID", "NET_ADMIN"];
+  });
+  assertRejected((candidate) => {
+    candidate.HostConfig.CapAdd = ["CHOWN", "CHOWN", "SETGID", "SETUID"];
+  });
+  assertRejected((candidate) => {
+    candidate.HostConfig.CapAdd = ["CHOWN", "CAP_CHOWN", "SETGID"];
+  });
+  assertRejected((candidate) => {
+    candidate.HostConfig.CapAdd = ["CHOWN", "SETGID", "SYS_ADMIN"];
+  });
+  assertRejected((candidate) => {
+    candidate.HostConfig.CapAdd = ["CAP_CAP_CHOWN", "SETGID", "SETUID"];
+  });
+  assertRejected((candidate) => {
+    candidate.HostConfig.CapAdd = [" CAP_CHOWN", "SETGID", "SETUID"];
+  });
+  assertRejected((candidate) => {
+    candidate.HostConfig.CapAdd = ["cap_chown", "SETGID", "SETUID"];
+  });
   assertRejected((candidate) => { candidate.HostConfig.GroupAdd = undefined; });
   assertRejected((candidate) => { candidate.HostConfig.GroupAdd = []; });
   assertRejected((candidate) => {
@@ -2100,6 +2281,10 @@ test("bootstrap container validator accepts Docker's isolated none-network shape
   }
 
   assertRejected((candidate) => { candidate.HostConfig.CapDrop = []; });
+  assertRejected((candidate) => { candidate.HostConfig.CapDrop = ["ALL", "NET_RAW"]; });
+  assertRejected((candidate) => {
+    candidate.HostConfig.SecurityOpt = ["no-new-privileges:true", "seccomp=unconfined"];
+  });
   assertRejected((candidate) => { candidate.HostConfig.Devices = [{}]; });
   assertRejected((candidate) => { candidate.HostConfig.Privileged = true; });
 
@@ -2586,7 +2771,7 @@ test("recover-bootstrap resumes the recorded integration container after read-on
     args.join(" ").includes("expectedDatabasesAbsent")
   );
   const initializationIndex = checkpoint.docker.execCalls.findIndex((args) =>
-    args.includes("/run/secrets/postgres/bootstrap.sql")
+    args.includes(bootstrapSqlTmpfsPath)
   );
   const verificationIndex = checkpoint.docker.execCalls.findIndex((args) =>
     args.join(" ").includes("has_database_privilege")
@@ -2614,6 +2799,11 @@ test("repair-bootstrap-start-failure replaces only the recorded failed helper", 
   );
   const failedId = originalState.targets[0].bootstrapContainerId;
   assert.ok(failedId, "expected recorded failed bootstrap container ID");
+  assert.equal(
+    checkpoint.docker.bootstrapContainers.get(failedId)?.HostConfig.GroupAdd,
+    undefined,
+    "legacy helper profile must not contain supplementary groups",
+  );
   const mainId = resourceManifest.targets[0]!.containerId;
   assert.ok(mainId, "expected recorded integration container ID");
   const mainContainerBefore = checkpoint.docker.containers.get(mainId);
@@ -2732,6 +2922,54 @@ test("repair-bootstrap-start-failure replaces only the recorded failed helper", 
   assert.deepEqual(checkpoint.docker.bootstrapCreatePurposes, ["integration", "rehearsal"]);
 });
 
+test("repair-bootstrap-start-failure rejects the exact PGDATA chown failure without mutating an unattested volume", async (t) => {
+  const checkpoint = await createBootstrapStartFailureCheckpoint();
+  t.after(checkpoint.cleanup);
+  checkpoint.docker.bootstrapLogs =
+    "chown: changing ownership of '/var/lib/postgresql/18/docker': Operation not permitted\n";
+  const manifestBefore = readFileSync(
+    join(checkpoint.stateDirectory, "manifest.json"),
+    "utf8",
+  );
+  const bootstrapStateBefore = readFileSync(
+    join(checkpoint.stateDirectory, "bootstrap-state.json"),
+    "utf8",
+  );
+  const state = parseBootstrapStateManifest(JSON.parse(bootstrapStateBefore));
+  const failedId = state.targets[0].bootstrapContainerId;
+  assert.ok(failedId, "expected recorded failed bootstrap helper");
+  const passwordPath = join(
+    state.targets[0].bootstrapSecretDirectory!,
+    "bootstrap-password",
+  );
+  const passwordModeBefore = lstatSync(passwordPath).mode & 0o7777;
+
+  const result = await runRepairBootstrapCli(checkpoint);
+
+  assert.notEqual(result.exitCode, 0);
+  assert.equal(
+    `${result.errors.join("\n")}${result.outputs.join("\n")}`.includes(
+      "Operation not permitted",
+    ),
+    false,
+  );
+  assert.equal(checkpoint.docker.bootstrapContainers.has(failedId), true);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+  assert.deepEqual(checkpoint.docker.bootstrapCreatePurposes, []);
+  assert.deepEqual(checkpoint.docker.mutations, []);
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.execCalls, []);
+  assert.equal(lstatSync(passwordPath).mode & 0o7777, passwordModeBefore);
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "manifest.json"), "utf8"),
+    manifestBefore,
+  );
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8"),
+    bootstrapStateBefore,
+  );
+});
+
 test("repair-bootstrap-start-failure rejects unrecognized failure and resource states before mutation", async (t) => {
   const scenarios: Array<{
     name: string;
@@ -2796,7 +3034,18 @@ test("repair-bootstrap-start-failure rejects unrecognized failure and resource s
     {
       name: "unexpected supplementary group",
       mutate: ({ docker }, failedId) => {
-        docker.bootstrapContainers.get(failedId)!.HostConfig.GroupAdd = ["12345"];
+        const gid = docker.bootstrapSpecs.get(failedId)!.secretAccessGid;
+        docker.bootstrapContainers.get(failedId)!.HostConfig.GroupAdd = [String(gid)];
+      },
+    },
+    {
+      name: "duplicate supplementary group in legacy profile",
+      mutate: ({ docker }, failedId) => {
+        const gid = docker.bootstrapSpecs.get(failedId)!.secretAccessGid;
+        docker.bootstrapContainers.get(failedId)!.HostConfig.GroupAdd = [
+          String(gid),
+          String(gid),
+        ];
       },
     },
     {
@@ -7301,6 +7550,10 @@ test("Docker creation adapter uses fixed argv for internal networks, fresh volum
   ));
   assert.ok(containerArgs.includes(postgresReference));
   assert.equal(containerArgs.includes("--publish"), false);
+  assert.equal(containerArgs.includes("--cap-add"), false);
+  assert.equal(containerArgs.includes("--cap-drop"), false);
+  assert.equal(containerArgs.includes("--read-only"), false);
+  assert.equal(containerArgs.includes("--security-opt"), false);
   assert.equal(containerArgs.includes("start"), false);
   assert.equal(containerArgs.includes("rm"), false);
   const maliciousTarget = {
