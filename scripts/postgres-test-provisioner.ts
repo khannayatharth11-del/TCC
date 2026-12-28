@@ -520,9 +520,15 @@ export interface DatabaseInitializationPlan {
 
 export interface DatabaseInitializationVerification {
   readonly clusterIdentity: string;
-  readonly databaseName: string;
-  readonly roleName: string;
-  readonly ownerName: string;
+  readonly databaseName: string | null;
+  readonly roleName: string | null;
+  readonly ownerName: string | null;
+  readonly unexpectedDatabaseCount: number;
+  readonly unexpectedRoleCount: number;
+  readonly databaseOwnedByRole: boolean;
+  readonly peerDatabaseAbsent: boolean;
+  readonly peerRoleAbsent: boolean;
+  readonly roleHasMembership: boolean;
   readonly roleAttributes: {
     readonly login: boolean;
     readonly superuser: boolean;
@@ -1060,42 +1066,71 @@ export function makeTargetDatabaseIdentifiers(
 export function buildBootstrapSql(plan: DatabaseInitializationPlan): string {
   const database = quoteSqlIdentifier(plan.databaseName);
   const role = quoteSqlIdentifier(plan.roleName);
+  const roleLiteral = quoteSqlLiteral(plan.roleName);
+  const databaseLiteral = quoteSqlLiteral(plan.databaseName);
   const password = quoteSqlLiteral(plan.password);
   return [
+    "DO $database_preflight$",
+    "BEGIN",
+    "  IF (SELECT count(*) FROM pg_catalog.pg_database) <> 3",
+    "     OR EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1'))",
+    `     OR EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = ${roleLiteral}) THEN`,
+    "    RAISE EXCEPTION 'unexpected PostgreSQL initialization state';",
+    "  END IF;",
+    "END;",
+    "$database_preflight$;",
     "SET password_encryption='scram-sha-256';",
     `CREATE ROLE ${role} LOGIN PASSWORD ${password} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;`,
     `CREATE DATABASE ${database} OWNER ${role};`,
     `REVOKE CONNECT ON DATABASE ${database} FROM PUBLIC;`,
     `GRANT CONNECT ON DATABASE ${database} TO ${role};`,
+    "DO $system_database_privileges$",
+    "BEGIN",
+    "  IF (SELECT count(*) FROM pg_catalog.pg_database) <> 4",
+    `     OR EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname NOT IN ('postgres', 'template0', 'template1', ${databaseLiteral})) THEN`,
+    "    RAISE EXCEPTION 'unexpected PostgreSQL database before system privilege isolation';",
+    "  END IF;",
+    "  EXECUTE 'REVOKE CONNECT ON DATABASE postgres FROM PUBLIC';",
+    "  EXECUTE 'REVOKE CONNECT ON DATABASE template0 FROM PUBLIC';",
+    "  EXECUTE 'REVOKE CONNECT ON DATABASE template1 FROM PUBLIC';",
+    `  EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM %I', 'postgres', ${roleLiteral});`,
+    `  EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM %I', 'template0', ${roleLiteral});`,
+    `  EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM %I', 'template1', ${roleLiteral});`,
+    "END;",
+    "$system_database_privileges$;",
     "",
   ].join("\n");
 }
 
 export function buildDatabaseVerificationSql(
   plan: Pick<DatabaseInitializationPlan, "databaseName" | "roleName">,
-  otherDatabaseName: string,
+  otherTarget: Pick<DatabaseInitializationPlan, "databaseName" | "roleName">,
 ): string {
   const database = quoteSqlLiteral(plan.databaseName);
   const role = quoteSqlLiteral(plan.roleName);
-  const otherDatabase = quoteSqlLiteral(otherDatabaseName);
-  const roleIdentifier = quoteSqlIdentifier(plan.roleName);
-  const databaseIdentifier = quoteSqlIdentifier(plan.databaseName);
-  const otherDatabaseIdentifier = quoteSqlIdentifier(otherDatabaseName);
+  const otherDatabase = quoteSqlLiteral(otherTarget.databaseName);
+  const otherRole = quoteSqlLiteral(otherTarget.roleName);
+  const expectedDatabases = `'postgres', 'template0', 'template1', ${database}`;
   return [
     "SELECT json_build_object(",
-    "'clusterIdentity', (SELECT system_identifier::text FROM pg_control_system()),",
-    "'databaseName', current_database(),",
-    "'roleName', current_user,",
-    `'ownerName', (SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname=${database}),`,
-    "'roleAttributes', json_build_object(",
-    "'login', rolcanlogin, 'superuser', rolsuper, 'createDatabase', rolcreatedb,",
-    "'createRole', rolcreaterole, 'replication', rolreplication,",
-    "'bypassRls', rolbypassrls, 'inherit', rolinherit",
-    `) FROM pg_roles WHERE rolname=${role},`,
-    `'publicConnect', COALESCE((SELECT bool_or(grantee=0 AND privilege_type='CONNECT') FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a WHERE d.datname=${database}), false),`,
-    `'roleConnect', has_database_privilege(${role}, ${database}, 'CONNECT'),`,
-    `'otherDatabaseConnect', has_database_privilege(${role}, ${otherDatabase}, 'CONNECT'),`,
-    `'unrelatedDatabaseConnect', COALESCE((SELECT bool_or(has_database_privilege(${role}, datname, 'CONNECT')) FROM pg_database WHERE datname NOT IN (${database}, ${otherDatabase})), false)`,
+    "'clusterIdentity', (SELECT system_identifier::text FROM pg_catalog.pg_control_system()),",
+    `'databaseName', (SELECT d.datname FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
+    `'roleName', (SELECT r.rolname FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
+    `'ownerName', (SELECT pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
+    `'unexpectedDatabaseCount', (SELECT count(*)::int FROM pg_catalog.pg_database WHERE datname NOT IN (${expectedDatabases})),`,
+    `'unexpectedRoleCount', (SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname NOT IN ('postgres', ${role}) AND rolname !~ '^pg_'),`,
+    `'databaseOwnedByRole', COALESCE((SELECT d.datdba = r.oid FROM pg_catalog.pg_database AS d CROSS JOIN pg_catalog.pg_roles AS r WHERE d.datname=${database} AND r.rolname=${role}), false),`,
+    `'peerDatabaseAbsent', NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname=${otherDatabase}),`,
+    `'peerRoleAbsent', NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=${otherRole}),`,
+    `'roleHasMembership', COALESCE((SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership_row WHERE membership_row.member=r.oid) FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}), true),`,
+    `'roleAttributes', (SELECT json_build_object(`,
+    "'login', r.rolcanlogin, 'superuser', r.rolsuper, 'createDatabase', r.rolcreatedb,",
+    "'createRole', r.rolcreaterole, 'replication', r.rolreplication,",
+    `'bypassRls', r.rolbypassrls, 'inherit', r.rolinherit) FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
+    `'publicConnect', COALESCE((SELECT bool_or(acl_entry.grantee=0 AND acl_entry.privilege_type='CONNECT') FROM pg_catalog.pg_database AS d CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) AS acl_entry WHERE d.datname=${database}), false),`,
+    `'roleConnect', COALESCE((SELECT pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT') FROM pg_catalog.pg_roles AS r CROSS JOIN pg_catalog.pg_database AS d WHERE r.rolname=${role} AND d.datname=${database}), false),`,
+    `'otherDatabaseConnect', COALESCE((SELECT pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT') FROM pg_catalog.pg_roles AS r CROSS JOIN pg_catalog.pg_database AS d WHERE r.rolname=${role} AND d.datname=${otherDatabase}), false),`,
+    `'unrelatedDatabaseConnect', COALESCE((SELECT bool_or(pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT')) FROM pg_catalog.pg_roles AS r CROSS JOIN pg_catalog.pg_database AS d WHERE r.rolname=${role} AND d.datname NOT IN (${database}, ${otherDatabase})), false)`,
     ")::text;",
   ].join("\n");
 }
@@ -1112,9 +1147,17 @@ export function parseDatabaseInitializationVerification(
   if (
     !isRecord(parsed) ||
     typeof parsed.clusterIdentity !== "string" ||
-    typeof parsed.databaseName !== "string" ||
-    typeof parsed.roleName !== "string" ||
-    typeof parsed.ownerName !== "string" ||
+    (typeof parsed.databaseName !== "string" && parsed.databaseName !== null) ||
+    (typeof parsed.roleName !== "string" && parsed.roleName !== null) ||
+    (typeof parsed.ownerName !== "string" && parsed.ownerName !== null) ||
+    !Number.isSafeInteger(parsed.unexpectedDatabaseCount) ||
+    (parsed.unexpectedDatabaseCount as number) < 0 ||
+    !Number.isSafeInteger(parsed.unexpectedRoleCount) ||
+    (parsed.unexpectedRoleCount as number) < 0 ||
+    typeof parsed.databaseOwnedByRole !== "boolean" ||
+    typeof parsed.peerDatabaseAbsent !== "boolean" ||
+    typeof parsed.peerRoleAbsent !== "boolean" ||
+    typeof parsed.roleHasMembership !== "boolean" ||
     !isRecord(parsed.roleAttributes) ||
     typeof parsed.publicConnect !== "boolean" ||
     typeof parsed.roleConnect !== "boolean" ||
@@ -1141,6 +1184,12 @@ export function parseDatabaseInitializationVerification(
     databaseName: parsed.databaseName,
     roleName: parsed.roleName,
     ownerName: parsed.ownerName,
+    unexpectedDatabaseCount: parsed.unexpectedDatabaseCount as number,
+    unexpectedRoleCount: parsed.unexpectedRoleCount as number,
+    databaseOwnedByRole: parsed.databaseOwnedByRole,
+    peerDatabaseAbsent: parsed.peerDatabaseAbsent,
+    peerRoleAbsent: parsed.peerRoleAbsent,
+    roleHasMembership: parsed.roleHasMembership,
     roleAttributes: {
       login: attributes.login as boolean,
       superuser: attributes.superuser as boolean,
@@ -1165,6 +1214,12 @@ export function verifyDatabaseInitialization(
     verification.databaseName !== plan.databaseName ||
     verification.roleName !== plan.roleName ||
     verification.ownerName !== plan.roleName ||
+    verification.unexpectedDatabaseCount !== 0 ||
+    verification.unexpectedRoleCount !== 0 ||
+    !verification.databaseOwnedByRole ||
+    !verification.peerDatabaseAbsent ||
+    !verification.peerRoleAbsent ||
+    verification.roleHasMembership ||
     verification.roleAttributes.login !== true ||
     verification.roleAttributes.superuser !== false ||
     verification.roleAttributes.createDatabase !== false ||
@@ -1183,28 +1238,35 @@ export function verifyDatabaseInitialization(
 
 function buildBootstrapContinuationDatabaseVerificationSql(
   target: Pick<BootstrapTargetState, "databaseName" | "roleName">,
-  otherDatabaseName: string,
+  otherTarget: Pick<BootstrapTargetState, "databaseName" | "roleName">,
   clusterIdentity: string,
 ): string {
   const database = quoteSqlLiteral(target.databaseName);
   const role = quoteSqlLiteral(target.roleName);
-  const otherDatabase = quoteSqlLiteral(otherDatabaseName);
+  const otherDatabase = quoteSqlLiteral(otherTarget.databaseName);
+  const otherRole = quoteSqlLiteral(otherTarget.roleName);
   const identity = quoteSqlLiteral(clusterIdentity);
+  const expectedDatabases = `'postgres', 'template0', 'template1', ${database}`;
   return [
     "SELECT json_build_object(",
     `'clusterIdentity', ${identity},`,
-    `'databaseName', (SELECT datname FROM pg_catalog.pg_database WHERE datname=${database}),`,
-    `'roleName', (SELECT rolname FROM pg_catalog.pg_roles WHERE rolname=${role}),`,
-    `'ownerName', (SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_catalog.pg_database WHERE datname=${database}),`,
+    `'databaseName', (SELECT d.datname FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
+    `'roleName', (SELECT r.rolname FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
+    `'ownerName', (SELECT pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
+    `'unexpectedDatabaseCount', (SELECT count(*)::int FROM pg_catalog.pg_database WHERE datname NOT IN (${expectedDatabases})),`,
+    `'unexpectedRoleCount', (SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname NOT IN ('postgres', ${role}) AND rolname !~ '^pg_'),`,
+    `'databaseOwnedByRole', COALESCE((SELECT d.datdba = r.oid FROM pg_catalog.pg_database AS d CROSS JOIN pg_catalog.pg_roles AS r WHERE d.datname=${database} AND r.rolname=${role}), false),`,
+    `'peerDatabaseAbsent', NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname=${otherDatabase}),`,
+    `'peerRoleAbsent', NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname=${otherRole}),`,
+    `'roleHasMembership', COALESCE((SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members AS membership_row WHERE membership_row.member=r.oid) FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}), true),`,
     "'roleAttributes', (SELECT json_build_object(",
-    "'login', rolcanlogin, 'superuser', rolsuper, 'createDatabase', rolcreatedb,",
-    "'createRole', rolcreaterole, 'replication', rolreplication,",
-    "'bypassRls', rolbypassrls, 'inherit', rolinherit",
-    `) FROM pg_catalog.pg_roles WHERE rolname=${role}),`,
-    `'publicConnect', COALESCE((SELECT bool_or(grantee=0 AND privilege_type='CONNECT') FROM pg_catalog.pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a WHERE d.datname=${database}), false),`,
-    `'roleConnect', has_database_privilege(${role}, ${database}, 'CONNECT'),`,
-    `'otherDatabaseConnect', COALESCE((SELECT has_database_privilege(${role}, datname, 'CONNECT') FROM pg_catalog.pg_database WHERE datname=${otherDatabase}), false),`,
-    `'unrelatedDatabaseConnect', COALESCE((SELECT bool_or(has_database_privilege(${role}, datname, 'CONNECT')) FROM pg_catalog.pg_database WHERE datname NOT IN (${database}, ${otherDatabase})), false)`,
+    "'login', r.rolcanlogin, 'superuser', r.rolsuper, 'createDatabase', r.rolcreatedb,",
+    "'createRole', r.rolcreaterole, 'replication', r.rolreplication,",
+    `'bypassRls', r.rolbypassrls, 'inherit', r.rolinherit) FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
+    `'publicConnect', COALESCE((SELECT bool_or(acl_entry.grantee=0 AND acl_entry.privilege_type='CONNECT') FROM pg_catalog.pg_database AS d CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(d.datacl, pg_catalog.acldefault('d', d.datdba))) AS acl_entry WHERE d.datname=${database}), false),`,
+    `'roleConnect', COALESCE((SELECT pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT') FROM pg_catalog.pg_roles AS r CROSS JOIN pg_catalog.pg_database AS d WHERE r.rolname=${role} AND d.datname=${database}), false),`,
+    `'otherDatabaseConnect', COALESCE((SELECT pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT') FROM pg_catalog.pg_roles AS r CROSS JOIN pg_catalog.pg_database AS d WHERE r.rolname=${role} AND d.datname=${otherDatabase}), false),`,
+    `'unrelatedDatabaseConnect', COALESCE((SELECT bool_or(pg_catalog.has_database_privilege(r.oid, d.oid, 'CONNECT')) FROM pg_catalog.pg_roles AS r CROSS JOIN pg_catalog.pg_database AS d WHERE r.rolname=${role} AND d.datname NOT IN (${database}, ${otherDatabase})), false)`,
     ")::text;",
   ].join("\n");
 }
@@ -6203,7 +6265,7 @@ async function prepareRunningBootstrapContinuation(
           "-c",
           buildBootstrapContinuationDatabaseVerificationSql(
             state,
-            context.bootstrapState.targets[1]!.databaseName,
+            context.bootstrapState.targets[1]!,
             clusterIdentity,
           ),
         ]);
@@ -9223,7 +9285,6 @@ async function executeRunningBootstrapContinuation(
     dependencies.enumerateHostIdentityGroups,
   );
   const finalContainerId = parseDockerContainerId(resource.containerId!);
-  const otherDatabaseName = state.targets[1]!.databaseName;
   const pinnedImage = await docker.inspectImage(postgresImageReference);
   if (pinnedImage === null) {
     throw new BootstrapRecoveryPreflightError("pinned-postgres-image-inspection");
@@ -9458,39 +9519,8 @@ async function executeRunningBootstrapContinuation(
         docker,
         finalContainerId,
         integration(),
-        otherDatabaseName,
+        state.targets[1]!,
       );
-      const clusterIdentity = parsePostgresSystemIdentifier(
-        await docker.execContainer(finalContainerId, [
-          "pg_controldata",
-          postgresDataDirectory,
-        ]),
-      );
-      if (clusterIdentity !== integration().clusterIdentity) {
-        throw new Error("Final target cluster identity differs from the retired helper");
-      }
-      const verificationOutput = await docker.execContainer(finalContainerId, [
-        "psql",
-        "-X",
-        "-q",
-        "-At",
-        "-v",
-        "ON_ERROR_STOP=1",
-        "-U",
-        integration().roleName,
-        "-d",
-        integration().databaseName,
-        "-c",
-        buildBootstrapContinuationDatabaseVerificationSql(
-          integration(),
-          otherDatabaseName,
-          clusterIdentity,
-        ),
-      ]);
-      const verification = parseDatabaseInitializationVerification(
-        verificationOutput,
-      );
-      verifyDatabaseInitialization(verification, integration());
       verifyBootstrapRetiredLogin(await docker.execContainer(finalContainerId, [
         "psql",
         "-X",
@@ -9573,7 +9603,7 @@ async function verifyFinalTargetRole(
   docker: DockerBootstrapAdapter,
   containerId: DockerContainerId,
   state: BootstrapTargetState,
-  otherDatabaseName: string,
+  otherTarget: Pick<BootstrapTargetState, "databaseName" | "roleName">,
 ): Promise<void> {
   const own = await docker.execContainer(containerId, [
     "psql",
@@ -9602,7 +9632,7 @@ async function verifyFinalTargetRole(
       "-U",
       state.roleName,
       "-d",
-      otherDatabaseName,
+      otherTarget.databaseName,
       "-c",
       "SELECT 1;",
     ]);
@@ -9643,6 +9673,30 @@ async function verifyFinalTargetRole(
     ]),
   );
   if (clusterIdentity !== state.clusterIdentity) {
+    throw new Error("Final PostgreSQL cluster identity changed");
+  }
+  const verification = parseDatabaseInitializationVerification(
+    await docker.execContainer(containerId, [
+      "psql",
+      "-X",
+      "-q",
+      "-At",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      state.roleName,
+      "-d",
+      state.databaseName,
+      "-c",
+      buildBootstrapContinuationDatabaseVerificationSql(
+        state,
+        otherTarget,
+        clusterIdentity,
+      ),
+    ]),
+  );
+  verifyDatabaseInitialization(verification, state);
+  if (verification.clusterIdentity !== state.clusterIdentity) {
     throw new Error("Final PostgreSQL cluster identity changed");
   }
 }
@@ -10159,8 +10213,7 @@ async function runBootstrapWorkflow(
       }
       let target = initialTarget;
       const plan = plans[targetIndex]!;
-      const otherDatabaseName =
-        state.targets[targetIndex === 0 ? 1 : 0]!.databaseName;
+      const otherTarget = state.targets[targetIndex === 0 ? 1 : 0]!;
       const pendingBootstrap: PendingProvisioningResource = {
         purpose: target.purpose,
         kind: "bootstrap-container",
@@ -10333,7 +10386,7 @@ async function runBootstrapWorkflow(
           "-d",
           "postgres",
           "-c",
-          buildBootstrapInitializationProbeSql(target, state.targets[1]!),
+          buildBootstrapInitializationProbeSql(target, otherTarget),
         ]);
         const probe = parseBootstrapInitializationProbe(probeOutput);
         verifyBootstrapInitializationProbe(probe);
@@ -10347,26 +10400,24 @@ async function runBootstrapWorkflow(
         });
       }
 
-      if (recovery !== undefined && targetIndex === 0) {
-        if (!runningHelperRecovery) {
-          const probeOutput = await docker.execContainer(bootstrapId, [
-            "psql",
-            "-X",
-            "-q",
-            "-At",
-            "-v",
-            "ON_ERROR_STOP=1",
-            "-U",
-            "postgres",
-            "-d",
-            "postgres",
-            "-c",
-            buildBootstrapInitializationProbeSql(target, state.targets[1]!),
-          ]);
-          verifyBootstrapInitializationProbe(
-            parseBootstrapInitializationProbe(probeOutput),
-          );
-        }
+      if (!runningHelperRecovery) {
+        const probeOutput = await docker.execContainer(bootstrapId, [
+          "psql",
+          "-X",
+          "-q",
+          "-At",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-U",
+          "postgres",
+          "-d",
+          "postgres",
+          "-c",
+          buildBootstrapInitializationProbeSql(target, otherTarget),
+        ]);
+        verifyBootstrapInitializationProbe(
+          parseBootstrapInitializationProbe(probeOutput),
+        );
       }
 
       state = withBootstrapStateUpdate(state, {
@@ -10416,7 +10467,7 @@ async function runBootstrapWorkflow(
         "-d",
         "postgres",
         "-c",
-        buildDatabaseVerificationSql(plan, otherDatabaseName),
+        buildDatabaseVerificationSql(plan, otherTarget),
       ]);
       const verification = parseDatabaseInitializationVerification(
         verificationOutput,
@@ -10575,7 +10626,7 @@ async function runBootstrapWorkflow(
         docker,
         target.containerId,
         state.targets[targetIndex]!,
-        otherDatabaseName,
+        state.targets[targetIndex === 0 ? 1 : 0]!,
       );
       state = updateBootstrapTarget(state, target.purpose, {
         finalAttestedAt: new Date().toISOString(),

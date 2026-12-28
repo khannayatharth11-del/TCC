@@ -35,6 +35,7 @@ import {
   createPostgresResources,
   createBootstrapWorkflowTestHarness,
   buildBootstrapSql,
+  buildDatabaseVerificationSql,
   buildBootstrapRetirementSql,
   buildBootstrapRetirementVerificationSql,
   buildBootstrapInitializationProbeSql,
@@ -505,6 +506,7 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
     clusterIdentity = "123456789012345678";
     failExecAt: string | undefined;
     failRetirementAssertion = false;
+    verificationOutputOverride: string | undefined;
     failStartBeforeDispatch = false;
     loseStartResponse = false;
     afterBootstrapStart:
@@ -792,7 +794,10 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
       ) {
         throw new Error("mocked SQL assertion failure");
       }
-      if (command.includes("bootstrap.sql")) return "";
+      if (command.includes("bootstrap.sql")) {
+        this.bootstrapLifecycleEvents.push(`sql:${identity}`);
+        return "";
+      }
       if (command.includes("expectedDatabasesAbsent")) {
         return this.initializationProbeOutput;
       }
@@ -803,7 +808,10 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
         return JSON.stringify({ login: false });
       }
       if (command.includes("json_build_object")) {
-        const role = command.match(/has_database_privilege\('([^']+)'/)?.[1];
+        if (this.verificationOutputOverride !== undefined) {
+          return this.verificationOutputOverride;
+        }
+        const role = command.match(/r\.rolname='([^']+)'/)?.[1];
         const database = command.match(/WHERE d\.datname='([^']+)'/)?.[1];
         if (!role || !database) throw new Error("verification query malformed");
         return JSON.stringify({
@@ -811,6 +819,12 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
           databaseName: database,
           roleName: role,
           ownerName: role,
+          unexpectedDatabaseCount: 0,
+          unexpectedRoleCount: 0,
+          databaseOwnedByRole: true,
+          peerDatabaseAbsent: true,
+          peerRoleAbsent: true,
+          roleHasMembership: false,
           roleAttributes: {
             login: true,
             superuser: false,
@@ -2140,12 +2154,36 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
   assert.equal(sql.includes("REVOKE CONNECT ON DATABASE"), true);
   assert.equal(sql.includes("ALTER ROLE postgres NOLOGIN PASSWORD NULL"), false);
 
+  const peerIdentifiers = makeTargetDatabaseIdentifiers(
+    parseProvisionerRunId(rehearsalRunId),
+  );
+  const verificationSql = buildDatabaseVerificationSql(plan, peerIdentifiers);
+  assert.match(verificationSql, /'databaseName', \(SELECT d\.datname FROM pg_catalog\.pg_database/);
+  assert.match(verificationSql, /'roleName', \(SELECT r\.rolname FROM pg_catalog\.pg_roles/);
+  assert.match(verificationSql, /'roleAttributes', \(SELECT json_build_object/);
+  assert.match(verificationSql, /pg_catalog\.has_database_privilege\(r\.oid, d\.oid, 'CONNECT'\)/);
+  assert.match(verificationSql, /COALESCE\(d\.datacl, pg_catalog\.acldefault\('d', d\.datdba\)\)/);
+  assert.match(verificationSql, /'peerDatabaseAbsent', NOT EXISTS/);
+  assert.match(verificationSql, /'peerRoleAbsent', NOT EXISTS/);
+  assert.match(verificationSql, /pg_catalog\.pg_auth_members/);
+  assert.equal(verificationSql.includes("current_database()"), false);
+  assert.equal(verificationSql.includes("current_user"), false);
+  assert.equal(verificationSql.includes("has_database_privilege('"), false);
+  assert.match(verificationSql, /'unexpectedDatabaseCount', \(SELECT count\(\*\)::int FROM pg_catalog\.pg_database WHERE datname NOT IN/);
+  assert.match(verificationSql, /'unexpectedRoleCount', \(SELECT count\(\*\)::int FROM pg_catalog\.pg_roles/);
+
   const verification = parseDatabaseInitializationVerification(
     JSON.stringify({
       clusterIdentity: "123456789012345678",
       databaseName: identifiers.databaseName,
       roleName: identifiers.roleName,
       ownerName: identifiers.roleName,
+      unexpectedDatabaseCount: 0,
+      unexpectedRoleCount: 0,
+      databaseOwnedByRole: true,
+      peerDatabaseAbsent: true,
+      peerRoleAbsent: true,
+      roleHasMembership: false,
       roleAttributes: {
         login: true,
         superuser: false,
@@ -2162,6 +2200,20 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
     }),
   );
   assert.doesNotThrow(() => verifyDatabaseInitialization(verification, plan));
+  for (const invalid of [
+    { ...verification, databaseOwnedByRole: false },
+    { ...verification, unexpectedDatabaseCount: 1 },
+    { ...verification, unexpectedRoleCount: 1 },
+    { ...verification, peerDatabaseAbsent: false },
+    { ...verification, peerRoleAbsent: false },
+    { ...verification, roleHasMembership: true },
+    { ...verification, roleAttributes: { ...verification.roleAttributes, superuser: true } },
+    { ...verification, publicConnect: true },
+    { ...verification, otherDatabaseConnect: true },
+    { ...verification, unrelatedDatabaseConnect: true },
+  ]) {
+    assert.throws(() => verifyDatabaseInitialization(invalid, plan));
+  }
 
   const retirementSql = buildBootstrapRetirementSql();
   const alterIndex = retirementSql.indexOf(
@@ -2243,6 +2295,60 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
     ...probe,
     extra: true,
   })));
+});
+
+test("integration and rehearsal initialization SQL isolate each target without changing datallowconn", () => {
+  const targets = [
+    makeTargetDatabaseIdentifiers(parseProvisionerRunId(integrationRunId)),
+    makeTargetDatabaseIdentifiers(parseProvisionerRunId(rehearsalRunId)),
+  ];
+  for (const [index, identifiers] of targets.entries()) {
+    const peer = targets[index === 0 ? 1 : 0]!;
+    const plan: DatabaseInitializationPlan = {
+      purpose: index === 0 ? "integration" : "rehearsal",
+      runId: parseProvisionerRunId(index === 0 ? integrationRunId : rehearsalRunId),
+      databaseName: identifiers.databaseName,
+      roleName: identifiers.roleName,
+      password: "dummy-application-password",
+      bootstrapPassword: "dummy-bootstrap-password",
+      bootstrapSqlPath: "/tmp/bootstrap.sql",
+      applicationCredentialPath: "/tmp/application.json",
+    };
+    const initializationSql = buildBootstrapSql(plan);
+    const verificationSql = buildDatabaseVerificationSql(plan, peer);
+
+    const databasePreflightIndex = initializationSql.indexOf("DO $database_preflight$");
+    const createRoleIndex = initializationSql.indexOf("CREATE ROLE");
+    const systemPrivilegeGuardIndex =
+      initializationSql.indexOf("DO $system_database_privileges$");
+    assert.ok(databasePreflightIndex >= 0);
+    assert.ok(databasePreflightIndex < createRoleIndex);
+    assert.ok(systemPrivilegeGuardIndex > createRoleIndex);
+    assert.match(initializationSql, /pg_database\) <> 3/);
+    assert.match(initializationSql, /unexpected PostgreSQL initialization state/);
+    assert.match(initializationSql, /pg_database\) <> 4/);
+    assert.match(initializationSql, new RegExp(`CREATE DATABASE "${identifiers.databaseName}" OWNER "${identifiers.roleName}"`));
+    assert.match(initializationSql, /REVOKE CONNECT ON DATABASE .* FROM PUBLIC/);
+    for (const systemDatabase of ["postgres", "template0", "template1"]) {
+      assert.match(
+        initializationSql,
+        new RegExp(`REVOKE CONNECT ON DATABASE ${systemDatabase} FROM PUBLIC`),
+      );
+      assert.match(
+        initializationSql,
+        new RegExp(`'${systemDatabase}', '${identifiers.roleName}'`),
+      );
+      assert.ok(
+        initializationSql.indexOf(`REVOKE CONNECT ON DATABASE ${systemDatabase} FROM PUBLIC`) >
+          systemPrivilegeGuardIndex,
+      );
+    }
+    assert.doesNotMatch(initializationSql, /FOR\s+database_record|pg_database\s+WHERE\s+datname\s*<>/);
+    assert.doesNotMatch(initializationSql, /ALLOW_CONNECTIONS|datallowconn/i);
+    assert.match(verificationSql, new RegExp(`datname='${identifiers.databaseName}'`));
+    assert.match(verificationSql, new RegExp(`datname='${peer.databaseName}'`));
+    assert.match(verificationSql, new RegExp(`rolname='${peer.roleName}'`));
+  }
 });
 
 test("bootstrap readiness ignores temporary initialization server until final PID 1 and loopback readiness", async () => {
@@ -3013,12 +3119,16 @@ test("bootstrap lifecycle initializes independent targets and retires bootstrap 
     const readyIndex = docker.bootstrapLifecycleEvents.indexOf(
       `ready:${target.bootstrapContainerId}`,
     );
+    const initializationIndex = docker.bootstrapLifecycleEvents.indexOf(
+      `sql:${target.bootstrapContainerId}`,
+    );
     const runningInspectionIndex = docker.bootstrapLifecycleEvents.indexOf(
       `inspect:${target.bootstrapContainerId}:running`,
     );
     assert.ok(startDispatchIndex >= 0);
     assert.ok(startDispatchIndex < readyIndex);
     assert.ok(readyIndex < runningInspectionIndex);
+    assert.ok(readyIndex < initializationIndex);
   }
   assert.equal(docker.bootstrapContainers.size, 0);
   assert.equal(docker.mutations.some((operation) => operation.includes("cleanup")), false);
@@ -6066,6 +6176,89 @@ test("isolated recovery test process exits naturally", async () => {
     /recover-bootstrap persists failure checkpoints and fails closed on ambiguity/,
   );
   assert.match(result.output, /retirement SQL assertion failure/);
+});
+
+test("compatibility smoke self-test generates protected SQL without Docker and streams verification via stdin", async () => {
+  const childEnvironment = { ...process.env };
+  delete childEnvironment.NODE_TEST_CONTEXT;
+  const result = await runChildProcess(
+    "bash",
+    [resolve("scripts/postgres-bootstrap-compatibility-smoke.sh"), "--self-test"],
+    {
+      cwd: process.cwd(),
+      env: childEnvironment,
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+    undefined,
+    30_000,
+  );
+  assert.equal(result.exitCode, 0, result.output);
+  assert.equal(
+    result.output.trim(),
+    "Production SQL generation and protected file permission self-test passed (bootstrap.sql 0440; application-password and verification.sql 0600).",
+  );
+  assert.doesNotMatch(result.output, /CREATE ROLE|CREATE DATABASE/i);
+
+  const smokeScript = readFileSync(
+    resolve("scripts/postgres-bootstrap-compatibility-smoke.sh"),
+    "utf8",
+  );
+  assert.match(smokeScript, /PROBE_APPLICATION_PASSWORD_PATH="\$temp_dir\/application-password"/);
+  assert.match(smokeScript, /source=\$bootstrap_dir,target=\/run\/secrets\/postgres,readonly/);
+  assert.match(
+    smokeScript,
+    /docker exec -i --user postgres "\$container_name" psql[\s\S]*?-f - < "\$temp_dir\/verification\.sql"/,
+  );
+  assert.doesNotMatch(smokeScript, /source=\$temp_dir\/verification\.sql/);
+});
+
+test("database verification drift prevents bootstrap credential retirement", async (t) => {
+  const checkpoint = await createBootstrapCreatedCheckpoint();
+  t.after(checkpoint.cleanup);
+  const identifiers = makeTargetDatabaseIdentifiers(
+    parseProvisionerRunId(integrationRunId),
+  );
+  checkpoint.docker.verificationOutputOverride = JSON.stringify({
+    clusterIdentity: checkpoint.docker.clusterIdentity,
+    databaseName: identifiers.databaseName,
+    roleName: identifiers.roleName,
+    ownerName: identifiers.roleName,
+    unexpectedDatabaseCount: 0,
+    unexpectedRoleCount: 0,
+    databaseOwnedByRole: true,
+    peerDatabaseAbsent: true,
+    peerRoleAbsent: true,
+    roleHasMembership: true,
+    roleAttributes: {
+      login: true,
+      superuser: false,
+      createDatabase: false,
+      createRole: false,
+      replication: false,
+      bypassRls: false,
+      inherit: false,
+    },
+    publicConnect: false,
+    roleConnect: true,
+    otherDatabaseConnect: false,
+    unrelatedDatabaseConnect: false,
+  });
+
+  await assert.rejects(
+    () => recoverBootstrapCheckpoint(checkpoint),
+    (error: unknown) =>
+      error instanceof BootstrapOperationError &&
+      error.stage === "database-verified",
+  );
+
+  assert.equal(
+    checkpoint.docker.execCalls.some((args) =>
+      args.join(" ").includes("ALTER ROLE postgres NOLOGIN PASSWORD NULL")
+    ),
+    false,
+  );
+  assert.equal(checkpoint.docker.mutations.includes("bootstrap:remove"), false);
+  assert.equal(checkpoint.docker.mutations.includes("final:start"), false);
 });
 
 test("recover-bootstrap records bootstrap-retired before attempting to stop the container", async (t) => {

@@ -2,11 +2,14 @@
 set -Eeuo pipefail
 
 usage() {
-  printf 'Usage: %s [--storage tmpfs|volume]\n' "${0##*/}" >&2
+  printf 'Usage: %s [--storage tmpfs|volume] | --self-test\n' "${0##*/}" >&2
 }
 
 storage=volume
-if [ "$#" -eq 1 ] && { [ "$1" = "--help" ] || [ "$1" = "-h" ]; }; then
+self_test=0
+if [ "$#" -eq 1 ] && [ "$1" = "--self-test" ]; then
+  self_test=1
+elif [ "$#" -eq 1 ] && { [ "$1" = "--help" ] || [ "$1" = "-h" ]; }; then
   usage
   exit 0
 elif [ "$#" -eq 2 ] && [ "$1" = "--storage" ]; then
@@ -23,12 +26,20 @@ if [ "$(uname -s)" != "Linux" ]; then
   printf 'This compatibility probe requires Linux.\n' >&2
   exit 2
 fi
-for required_command in docker python3 openssl; do
+for required_command in openssl stat; do
   if ! command -v "$required_command" >/dev/null 2>&1; then
     printf 'Required command is unavailable: %s\n' "$required_command" >&2
     exit 2
   fi
 done
+if [ "$self_test" -eq 0 ]; then
+  for required_command in docker python3; do
+    if ! command -v "$required_command" >/dev/null 2>&1; then
+      printf 'Required command is unavailable: %s\n' "$required_command" >&2
+      exit 2
+    fi
+  done
+fi
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tsx="$repo_root/node_modules/.bin/tsx"
@@ -53,6 +64,7 @@ readonly probe_id="tcc-compat-$(openssl rand -hex 12)"
 readonly container_name="$probe_id"
 readonly volume_name="${probe_id}-data"
 temp_dir=''
+bootstrap_dir=''
 container_owned=0
 volume_owned=0
 
@@ -80,6 +92,107 @@ cleanup() {
 }
 trap cleanup EXIT
 
+umask 077
+temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/${probe_id}.XXXXXXXX")
+case "$temp_dir" in
+  *,*)
+    printf 'Temporary path contains a character unsafe for Docker mount parsing.\n' >&2
+    exit 2
+    ;;
+esac
+chmod 0700 "$temp_dir"
+chgrp "$gid" "$temp_dir"
+bootstrap_dir="$temp_dir/bootstrap"
+mkdir -- "$bootstrap_dir"
+chmod 0710 "$bootstrap_dir"
+chgrp "$gid" "$bootstrap_dir"
+openssl rand -hex 32 | tr -d '\n' > "$bootstrap_dir/bootstrap-password"
+openssl rand -hex 32 | tr -d '\n' > "$temp_dir/application-password"
+chmod 0440 "$bootstrap_dir/bootstrap-password"
+chgrp "$gid" "$bootstrap_dir/bootstrap-password"
+chmod 0600 "$temp_dir/application-password"
+chgrp "$gid" "$temp_dir/application-password"
+
+(
+  cd -- "$repo_root"
+  PROBE_BOOTSTRAP_SQL_PATH="$bootstrap_dir/bootstrap.sql" \
+    PROBE_VERIFICATION_SQL_PATH="$temp_dir/verification.sql" \
+    PROBE_APPLICATION_PASSWORD_PATH="$temp_dir/application-password" \
+    "$tsx" --eval '
+      import { readFileSync, writeFileSync } from "node:fs";
+      import {
+        buildBootstrapSql,
+        buildDatabaseVerificationSql,
+        makeTargetDatabaseIdentifiers,
+        parseProvisionerRunId,
+      } from "./scripts/postgres-test-provisioner.ts";
+      const current = makeTargetDatabaseIdentifiers(
+        parseProvisionerRunId("0b4a1f2c-7d3e-4a56-8b90-123456789abc"),
+      );
+      const peer = makeTargetDatabaseIdentifiers(
+        parseProvisionerRunId("1b4a1f2c-7d3e-4a56-8b90-123456789abc"),
+      );
+      const plan = {
+        purpose: "integration" as const,
+        runId: parseProvisionerRunId("0b4a1f2c-7d3e-4a56-8b90-123456789abc"),
+        ...current,
+        password: readFileSync(process.env.PROBE_APPLICATION_PASSWORD_PATH!, "utf8"),
+        bootstrapPassword: "compatibility-probe-only",
+        bootstrapSqlPath: "/run/secrets/postgres/bootstrap.sql",
+        applicationCredentialPath: "/run/secrets/postgres/application.json",
+      };
+      const bootstrapSql = buildBootstrapSql(plan);
+      const verificationSql = buildDatabaseVerificationSql(plan, peer);
+      if (
+        !bootstrapSql.includes("CREATE DATABASE") ||
+        !verificationSql.includes("pg_catalog.acldefault") ||
+        !verificationSql.includes("unexpectedDatabaseCount")
+      ) {
+        throw new Error("Production SQL generator output is incomplete");
+      }
+      writeFileSync(
+        process.env.PROBE_BOOTSTRAP_SQL_PATH!,
+        bootstrapSql,
+        { mode: 0o440, flag: "wx" },
+      );
+      writeFileSync(
+        process.env.PROBE_VERIFICATION_SQL_PATH!,
+        verificationSql,
+        { mode: 0o600, flag: "wx" },
+      );
+    '
+)
+chmod 0440 "$bootstrap_dir/bootstrap.sql"
+chgrp "$gid" "$bootstrap_dir/bootstrap.sql"
+chmod 0600 "$temp_dir/verification.sql"
+chgrp "$gid" "$temp_dir/verification.sql"
+
+host_uid=$(id -u)
+verify_file_metadata() {
+  local path=$1
+  local expected=$2
+  local actual
+  actual=$(stat -c '%u:%g:%a:%F' -- "$path") || {
+    printf 'Temporary compatibility file metadata could not be inspected.\n' >&2
+    return 1
+  }
+  if [ "$actual" != "$expected" ]; then
+    printf 'Temporary compatibility file ownership, group, type, or mode is unsafe.\n' >&2
+    return 1
+  fi
+}
+verify_file_metadata "$bootstrap_dir/bootstrap-password" "$host_uid:$gid:440:regular file"
+verify_file_metadata "$bootstrap_dir/bootstrap.sql" "$host_uid:$gid:440:regular file"
+verify_file_metadata "$temp_dir/application-password" "$host_uid:$gid:600:regular file"
+verify_file_metadata "$temp_dir/verification.sql" "$host_uid:$gid:600:regular file"
+verify_file_metadata "$bootstrap_dir" "$host_uid:$gid:710:directory"
+verify_file_metadata "$temp_dir" "$host_uid:$gid:700:directory"
+
+if [ "$self_test" -eq 1 ]; then
+  printf 'Production SQL generation and protected file permission self-test passed (bootstrap.sql 0440; application-password and verification.sql 0600).\n'
+  exit 0
+fi
+
 if docker container inspect "$container_name" >/dev/null 2>&1; then
   printf 'Generated container name already exists; refusing to touch it.\n' >&2
   exit 2
@@ -99,22 +212,6 @@ if (img.get("Os"), img.get("Architecture")) != ("linux", "amd64"):
 if not isinstance(refs,list) or not any(r in (full,full[len("docker.io/library/"):]) for r in refs):
     raise SystemExit("Wrong image digest")
 ' "$image" || exit 2
-
-temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/${probe_id}.XXXXXXXX")
-case "$temp_dir" in
-  *,*)
-    printf 'Temporary path contains a character unsafe for Docker mount parsing.\n' >&2
-    exit 2
-    ;;
-esac
-chmod 0710 "$temp_dir"
-umask 077
-dummy_password=$(openssl rand -hex 32)
-printf '%s' "$dummy_password" > "$temp_dir/bootstrap-password"
-printf 'SELECT 1;\n' > "$temp_dir/bootstrap.sql"
-unset dummy_password
-chmod 0440 "$temp_dir/bootstrap-password"
-chmod 0440 "$temp_dir/bootstrap.sql"
 
 wrapper=$(
   cd -- "$repo_root"
@@ -147,7 +244,7 @@ docker run --detach \
   --tmpfs "/var/run/postgresql:rw,noexec,nosuid,nodev,size=67108864,mode=0770" \
   --shm-size 64m \
   "${database_mount[@]}" \
-  --mount "type=bind,source=$temp_dir,target=/run/secrets/postgres,readonly" \
+  --mount "type=bind,source=$bootstrap_dir,target=/run/secrets/postgres,readonly" \
   --env POSTGRES_PASSWORD_FILE=/run/secrets/postgres/bootstrap-password \
   --env POSTGRES_DB=postgres \
   --env 'POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=trust' \
@@ -253,7 +350,7 @@ else:
     expected_tmpfs["/var/lib/postgresql"] = "rw,noexec,nosuid,nodev,size=1073741824,mode=0755"
 if tmpfs != expected_tmpfs:
     raise SystemExit("probe tmpfs configuration attestation failed")
-' "$image" "$gid" "$storage" "$probe_id" "$temp_dir" "$volume_name" "$wrapper" || exit 1
+' "$image" "$gid" "$storage" "$probe_id" "$bootstrap_dir" "$volume_name" "$wrapper" || exit 1
 capabilities=$(docker inspect --format '{{json .HostConfig.CapAdd}}' "$container_name")
 none_network_inspection=$(docker network inspect --format '{{json .}}' none) || {
   printf 'Could not inspect Docker built-in none-network identity.\n' >&2
@@ -341,7 +438,37 @@ pgdata_metadata=$(docker exec "$container_name" stat -c '%u:%a' /var/lib/postgre
   printf 'PGDATA ownership or mode verification failed.\n' >&2
   exit 1
 }
-result=$(docker exec --user postgres "$container_name" psql -X -qAt -U postgres -d postgres -v ON_ERROR_STOP=1 -f /run/postgresql/.bootstrap.sql)
-[ "$result" = 1 ] || exit 1
+if ! docker exec --user postgres "$container_name" psql \
+  -X -q -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  -f /run/postgresql/.bootstrap.sql >/dev/null 2>&1; then
+  printf 'Production-generated initialization SQL failed; diagnostics are withheld.\n' >&2
+  exit 1
+fi
+if ! verification=$(docker exec -i --user postgres "$container_name" psql \
+  -X -qAt -U postgres -d postgres -v ON_ERROR_STOP=1 \
+  -f - < "$temp_dir/verification.sql" 2>/dev/null); then
+  printf 'Production-generated verification SQL failed; diagnostics are withheld.\n' >&2
+  exit 1
+fi
+printf '%s' "$verification" | (
+  cd -- "$repo_root"
+  "$tsx" --eval '
+    import { readFileSync } from "node:fs";
+    import {
+      makeTargetDatabaseIdentifiers,
+      parseDatabaseInitializationVerification,
+      parseProvisionerRunId,
+      verifyDatabaseInitialization,
+    } from "./scripts/postgres-test-provisioner.ts";
+    const target = makeTargetDatabaseIdentifiers(
+      parseProvisionerRunId("0b4a1f2c-7d3e-4a56-8b90-123456789abc"),
+    );
+    const verification = parseDatabaseInitializationVerification(readFileSync(0, "utf8"));
+    verifyDatabaseInitialization(verification, target);
+  '
+) || {
+  printf 'Production-generated database verification failed; diagnostics are withheld.\n' >&2
+  exit 1
+}
 
 printf 'PostgreSQL bootstrap compatibility probe passed (%s storage).\n' "$storage"

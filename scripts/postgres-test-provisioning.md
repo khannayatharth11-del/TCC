@@ -217,12 +217,42 @@ independent investigation. Do not treat a fresh-target run as recovery or
 evidence that the old volume was empty.
 
 The mocked compatibility and rejection coverage is in
-`scripts/postgres-test-provisioner.test.ts`. Before any separately authorized
-live attempt, verify the exact pinned image and entrypoint on the approved Linux host, inspect the
-resulting helper's exact capability configuration, and verify final-container
+`scripts/postgres-test-provisioner.test.ts`. The opt-in isolated SQL probe
+executes the production-generated initialization and verification SQL with
+dummy credentials against a disposable PostgreSQL container. Initialization
+rejects databases outside `postgres`, `template0`, `template1`, and the target
+before mutation, rechecks that exact set before system-database ACL changes,
+and does not change `datallowconn`. Verification rejects unexpected databases
+even when they deny `CONNECT`. The probe sends verification SQL through
+`docker exec -i`/psql stdin; the dummy application-password source and
+verification SQL remain in private temporary storage outside the bootstrap
+bind mount. It is intentionally not part of the standard test commands and
+was not run during this task.
+
+To exercise the exported SQL builders and assert host-side file metadata
+without Docker or PostgreSQL:
+
+```sh
+./scripts/postgres-bootstrap-compatibility-smoke.sh --self-test
+```
+
+On an approved Linux host with the exact pinned image already present and
+Docker use separately authorized, run either:
+
+```sh
+./scripts/postgres-bootstrap-compatibility-smoke.sh --storage tmpfs
+```
+
+or:
+
+```sh
+./scripts/postgres-bootstrap-compatibility-smoke.sh --storage volume
+```
+
+Before any separately authorized full provisioning, inspect the resulting
+helper's exact capability configuration and verify final-container
 configuration against the current non-privileged/no-added-capabilities
-contract. This implementation has not run live Docker or PostgreSQL
-verification.
+contract.
 
 The bootstrap command performs fresh daemon inspection and the same internal
 interactive `EXCLUSIVE CONTROL` authorization gate. It does not accept a
