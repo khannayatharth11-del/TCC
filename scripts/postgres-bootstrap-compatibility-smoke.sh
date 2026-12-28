@@ -89,17 +89,16 @@ if [ "$storage" = volume ] && docker volume inspect "$volume_name" >/dev/null 2>
   exit 2
 fi
 
-image_digests=$(docker image inspect --format '{{json .RepoDigests}}' "$image" 2>/dev/null) || {
-  printf 'Approved digest-pinned PostgreSQL image is not available locally.\n' >&2
-  exit 2
-}
-case "$image_digests" in
-  *"$image"*) ;;
-  *)
-    printf 'Local PostgreSQL image digest attestation failed.\n' >&2
-    exit 2
-    ;;
-esac
+docker image inspect "$image" | python3 -c '
+import json, sys
+img, = json.load(sys.stdin)
+full = sys.argv[1]
+refs = img.get("RepoDigests")
+if (img.get("Os"), img.get("Architecture")) != ("linux", "amd64"):
+    raise SystemExit("Wrong image platform")
+if not isinstance(refs,list) or not any(r in (full,full[len("docker.io/library/"):]) for r in refs):
+    raise SystemExit("Wrong image digest")
+' "$image" || exit 2
 
 temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/${probe_id}.XXXXXXXX")
 case "$temp_dir" in
@@ -224,18 +223,13 @@ if (obj["Config"].get("Image") != expected_image
     raise SystemExit("probe container security configuration attestation failed")
 mounts = obj.get("Mounts", [])
 destinations = {m.get("Destination") for m in mounts}
-expected_destinations = {
-    "/tmp", "/var/run/postgresql", "/run/secrets/postgres",
-    "/var/lib/postgresql",
-}
-if destinations != expected_destinations:
-    raise SystemExit("probe mount set attestation failed")
-for destination in ("/tmp", "/var/run/postgresql"):
-    mount = [m for m in mounts if m.get("Destination") == destination]
-    if len(mount) != 1 or mount[0].get("Type") != "tmpfs" or mount[0].get("RW") is not True:
-        raise SystemExit("probe temporary mount attestation failed")
+expected = {"/run/secrets/postgres"}
+if storage == "volume":
+    expected.add("/var/lib/postgresql")
+if destinations != expected or len(mounts) != len(expected):
+    raise SystemExit("Unexpected mounts")
 secret = [m for m in mounts if m.get("Destination") == "/run/secrets/postgres"]
-if (len(secret) != 1 or secret[0].get("RW") is not False
+if (len(secret) != 1 or secret[0].get("Type") != "bind" or secret[0].get("RW") is not False
         or secret[0].get("Source") != secret_source):
     raise SystemExit("probe secret mount is not read-only")
 tmpfs = host.get("Tmpfs", {})
@@ -257,9 +251,6 @@ if storage == "volume":
         raise SystemExit("probe volume-nocopy configuration attestation failed")
 else:
     expected_tmpfs["/var/lib/postgresql"] = "rw,noexec,nosuid,nodev,size=1073741824,mode=0755"
-    data = [m for m in mounts if m.get("Destination") == "/var/lib/postgresql"]
-    if len(data) != 1 or data[0].get("Type") != "tmpfs" or data[0].get("RW") is not True:
-        raise SystemExit("probe database tmpfs attestation failed")
 if tmpfs != expected_tmpfs:
     raise SystemExit("probe tmpfs configuration attestation failed")
 ' "$image" "$gid" "$storage" "$probe_id" "$temp_dir" "$volume_name" "$wrapper" || exit 1
@@ -272,7 +263,7 @@ for _ in $(seq 1 180); do
   if [ "$running" != true ]; then
     break
   fi
-  if docker exec "$container_name" gosu postgres pg_isready -U postgres -d postgres >/dev/null 2>&1; then
+  if docker exec --user postgres "$container_name" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then
     ready=1
     break
   fi
@@ -284,7 +275,8 @@ if [ "$ready" -ne 1 ]; then
 fi
 
 postgres_uid=$(docker exec "$container_name" id -u postgres)
-effective_uid=$(docker exec "$container_name" gosu postgres id -u)
+[ "$(docker exec --user postgres "$container_name" cat /proc/1/comm)" = postgres ] || exit 1
+effective_uid=$(docker exec --user postgres "$container_name" awk '/^Uid:/ {print $3}' /proc/1/status)
 postgres_gid=$(docker exec "$container_name" id -g postgres)
 [ "$effective_uid" = "$postgres_uid" ] || {
   printf 'Effective postgres identity verification failed.\n' >&2
@@ -312,11 +304,7 @@ pgdata_metadata=$(docker exec "$container_name" stat -c '%u:%a' /var/lib/postgre
   printf 'PGDATA ownership or mode verification failed.\n' >&2
   exit 1
 }
-docker exec "$container_name" gosu postgres \
-  psql -U postgres -d postgres -v ON_ERROR_STOP=1 -f /run/postgresql/.bootstrap.sql \
-  >/dev/null 2>&1 || {
-    printf 'Staged SQL readability/execution verification failed.\n' >&2
-    exit 1
-  }
+result=$(docker exec --user postgres "$container_name" psql -X -qAt -U postgres -d postgres -v ON_ERROR_STOP=1 -f /run/postgresql/.bootstrap.sql)
+[ "$result" = 1 ] || exit 1
 
 printf 'PostgreSQL bootstrap compatibility probe passed (%s storage).\n' "$storage"
