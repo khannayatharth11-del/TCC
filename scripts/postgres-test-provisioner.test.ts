@@ -59,8 +59,12 @@ import {
   verifyPostgresImage,
   verifyImagesReadOnly,
   resumePostgresResources,
+  recoverRunningBootstrapPostgresTargets,
+  continueRunningBootstrapPostgresTargets,
   verifyPostgresPasswordFileEntrypoint,
   verifyBootstrapContainerInspection,
+  verifyBootstrapNoneNetworkAttachment,
+  verifyBootstrapNoneNetworkInspection,
   createBootstrapEntrypointCommand,
   parseDatabaseInitializationVerification,
   verifyDatabaseInitialization,
@@ -126,6 +130,14 @@ function postgresImage(
       Volumes: { "/var/lib/postgresql": {} },
     },
     ...overrides,
+  };
+}
+
+function runningDockerNoneNetworkInspection() {
+  return {
+    ...dockerNoneNetworkInspection(),
+    NetworkID: "2".repeat(64),
+    EndpointID: "3".repeat(64),
   };
 }
 
@@ -508,14 +520,20 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
     bootstrapPasswordPresent: true,
     expectedDatabasesAbsent: true,
     expectedRolesAbsent: true,
+    databaseNames: ["postgres", "template0", "template1"],
+    unexpectedRoleCount: 0,
+    unexpectedSchemaCount: 0,
+    unexpectedObjectCount: 0,
   });
     bootstrapLogs =
       "/usr/local/bin/docker-entrypoint.sh: line 88: /run/secrets/postgres/bootstrap-password: Permission denied\n";
     readonly removedBootstrapIds: string[] = [];
     beforeBootstrapStop: ((identity: string) => void) | undefined;
+  loseBootstrapStopResponse = false;
   beforeBootstrapStart: ((identity: string) => void) | undefined;
   beforeBootstrapStartDispatch: ((identity: string) => void) | undefined;
     beforeBootstrapRemove: ((identity: string) => void) | undefined;
+  loseBootstrapRemoveResponse = false;
     private nextBootstrapId = 1;
 
     async inspectEntrypointScript(reference: string): Promise<string> {
@@ -697,6 +715,10 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
       container.State.FinishedAt = "0001-01-01T00:00:00Z";
       if (isBootstrapContainer) {
         this.bootstrapLifecycleEvents.push(`started:${identity}`);
+        const attachment = container.NetworkSettings.Networks?.none;
+        if (!attachment) throw new Error("none network attachment missing");
+        attachment.NetworkID = "2".repeat(64);
+        attachment.EndpointID = "3".repeat(64);
         this.afterBootstrapStart?.(identity, container);
       }
       if (isBootstrapContainer && this.loseStartResponse) {
@@ -727,6 +749,10 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
       container.State.Running = false;
       container.State.Status = "exited";
       container.State.FinishedAt = new Date().toISOString();
+      if (this.loseBootstrapStopResponse) {
+        this.loseBootstrapStopResponse = false;
+        throw new DockerCommandError(1, "timeout");
+      }
     }
 
     async removeContainer(identity: string): Promise<void> {
@@ -737,6 +763,10 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
       this.removedBootstrapIds.push(identity);
       this.bootstrapContainers.delete(identity);
       this.afterMutation?.(operation);
+      if (this.loseBootstrapRemoveResponse) {
+        this.loseBootstrapRemoveResponse = false;
+        throw new DockerCommandError(1, "timeout");
+      }
     }
 
     async execContainer(identity: string, args: readonly string[]): Promise<string> {
@@ -769,6 +799,9 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
       if (command.includes("rolpassword IS NULL")) {
         return JSON.stringify({ login: false, passwordRemoved: true });
       }
+      if (command.includes("pg_catalog.pg_roles WHERE rolname='postgres'")) {
+        return JSON.stringify({ login: false });
+      }
       if (command.includes("json_build_object")) {
         const role = command.match(/has_database_privilege\('([^']+)'/)?.[1];
         const database = command.match(/WHERE d\.datname='([^']+)'/)?.[1];
@@ -798,8 +831,8 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
         const databaseIndex = args.indexOf("-d");
         return `${args[roleIndex + 1]}:${args[databaseIndex + 1]}\n`;
       }
-      if (command.includes("system_identifier")) {
-        return `${this.clusterIdentity}\n`;
+      if (args[0] === "pg_controldata") {
+        return `Database system identifier: ${this.clusterIdentity}\n`;
       }
       if (command.includes("SELECT 1;") && args.includes("postgres")) {
         throw new DockerCommandError(2, "command");
@@ -815,6 +848,32 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
         this.bootstrapLifecycleEvents.push(`ready:${identity}`);
       }
       this.mutations.push(identity.startsWith("e") ? "bootstrap:ready" : "final:ready");
+    }
+
+    async waitForBootstrapReady(identity: string): Promise<void> {
+      this.bootstrapLifecycleEvents.push(`ready:${identity}`);
+    }
+
+    async inspectBuiltinNoneNetwork() {
+      this.calls.push("inspectBuiltinNoneNetwork");
+      const container = [...this.bootstrapContainers.values()].find((candidate) =>
+        candidate.State.Running
+      );
+      if (!container) throw new Error("running bootstrap container not found");
+      const attachment = container.NetworkSettings.Networks?.none;
+      if (!attachment) throw new Error("none network attachment not found");
+      return {
+        Id: attachment.NetworkID,
+        Name: "none",
+        Created: "2026-12-12T23:53:13.899190544Z",
+        Driver: "null",
+        Scope: "local",
+        Internal: false,
+        Labels: null,
+        Containers: {
+          [container.Id]: { EndpointID: attachment.EndpointID },
+        },
+      };
     }
   }
 
@@ -1053,6 +1112,22 @@ async function createBootstrapCreatedCheckpoint() {
   };
 }
 
+async function createRunningBootstrapCheckpoint() {
+  const checkpoint = await createBootstrapCreatedCheckpoint();
+  const state = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  const bootstrapId = state.targets[0]!.bootstrapContainerId!;
+  await checkpoint.docker.startContainer(bootstrapId);
+  checkpoint.docker.mutations.length = 0;
+  checkpoint.docker.startRequests.length = 0;
+  checkpoint.docker.bootstrapLifecycleEvents.length = 0;
+  checkpoint.docker.bootstrapInspectionRequests.length = 0;
+  checkpoint.docker.execCalls.length = 0;
+  checkpoint.docker.calls.length = 0;
+  return checkpoint;
+}
+
 async function createBootstrapStartFailureCheckpoint() {
   const checkpoint = await createBootstrapCreatedCheckpoint();
   const state = parseBootstrapStateManifest(
@@ -1146,6 +1221,30 @@ async function recoverBootstrapCheckpoint(
   );
 }
 
+async function recoverRunningBootstrapCheckpoint(
+  checkpoint: BootstrapCreatedCheckpoint,
+  overrides: Partial<BootstrapProvisioningOptions> = {},
+) {
+  return withExactTerminalAuthorization(
+    () => recoverRunningBootstrapPostgresTargets(
+      checkpoint.docker,
+      bootstrapRecoveryOptions(checkpoint, overrides),
+    ),
+  );
+}
+
+async function continueRunningBootstrapCheckpoint(
+  checkpoint: BootstrapCreatedCheckpoint,
+  overrides: Partial<BootstrapProvisioningOptions> = {},
+) {
+  return withExactTerminalAuthorization(
+    () => continueRunningBootstrapPostgresTargets(
+      checkpoint.docker,
+      bootstrapRecoveryOptions(checkpoint, overrides),
+    ),
+  );
+}
+
 async function repairBootstrapCheckpoint(
   checkpoint: BootstrapCreatedCheckpoint,
   overrides: Partial<BootstrapProvisioningOptions> = {},
@@ -1179,6 +1278,42 @@ async function runRecoveryBootstrapCli(
   return { exitCode, errors, outputs };
 }
 
+async function runContinueRunningBootstrapCli(
+  checkpoint: BootstrapCreatedCheckpoint,
+): Promise<{ exitCode: number; errors: string[]; outputs: string[] }> {
+  const errors: string[] = [];
+  const outputs: string[] = [];
+  const action = () => runProvisionerCli(
+    ["continue-running-bootstrap-recovery", "--state-dir", checkpoint.stateDirectory],
+    {
+      docker: checkpoint.docker,
+      environment: safeEnvironment(),
+      writeError: (message) => errors.push(message),
+      writeOutput: (message) => outputs.push(message),
+    },
+  );
+  const exitCode = await withExactTerminalAuthorization(action);
+  return { exitCode, errors, outputs };
+}
+
+async function runCheckRunningBootstrapContinuationCli(
+  checkpoint: BootstrapCreatedCheckpoint,
+): Promise<{ exitCode: number; errors: string[]; outputs: string[] }> {
+  const errors: string[] = [];
+  const outputs: string[] = [];
+  const action = () => runProvisionerCli(
+    ["check-running-bootstrap-continuation", "--state-dir", checkpoint.stateDirectory],
+    {
+      docker: checkpoint.docker,
+      environment: safeEnvironment(),
+      writeError: (message) => errors.push(message),
+      writeOutput: (message) => outputs.push(message),
+    },
+  );
+  const exitCode = await withExactTerminalAuthorization(action);
+  return { exitCode, errors, outputs };
+}
+
 async function runCheckBootstrapRecoveryCli(
   checkpoint: BootstrapCreatedCheckpoint,
   interactive = true,
@@ -1197,6 +1332,45 @@ async function runCheckBootstrapRecoveryCli(
   const exitCode = await (interactive
     ? withExactTerminalAuthorization(action)
     : withNonInteractiveTerminal(action));
+  return { exitCode, errors, outputs };
+}
+
+async function runCheckRunningBootstrapRecoveryCli(
+  checkpoint: BootstrapCreatedCheckpoint,
+  interactive = true,
+): Promise<{ exitCode: number; errors: string[]; outputs: string[] }> {
+  const errors: string[] = [];
+  const outputs: string[] = [];
+  const action = () => runProvisionerCli(
+    ["check-running-bootstrap-recovery", "--state-dir", checkpoint.stateDirectory],
+    {
+      docker: checkpoint.docker,
+      environment: safeEnvironment(),
+      writeError: (message) => errors.push(message),
+      writeOutput: (message) => outputs.push(message),
+    },
+  );
+  const exitCode = await (interactive
+    ? withExactTerminalAuthorization(action)
+    : withNonInteractiveTerminal(action));
+  return { exitCode, errors, outputs };
+}
+
+async function runRunningBootstrapRecoveryCli(
+  checkpoint: BootstrapCreatedCheckpoint,
+): Promise<{ exitCode: number; errors: string[]; outputs: string[] }> {
+  const errors: string[] = [];
+  const outputs: string[] = [];
+  const action = () => runProvisionerCli(
+    ["recover-running-bootstrap", "--state-dir", checkpoint.stateDirectory],
+    {
+      docker: checkpoint.docker,
+      environment: safeEnvironment(),
+      writeError: (message) => errors.push(message),
+      writeOutput: (message) => outputs.push(message),
+    },
+  );
+  const exitCode = await withExactTerminalAuthorization(action);
   return { exitCode, errors, outputs };
 }
 
@@ -2043,16 +2217,181 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
     bootstrapPasswordPresent: true,
     expectedDatabasesAbsent: true,
     expectedRolesAbsent: true,
+    databaseNames: ["postgres", "template0", "template1"],
+    unexpectedRoleCount: 0,
+    unexpectedSchemaCount: 0,
+    unexpectedObjectCount: 0,
   }));
   assert.doesNotThrow(() => verifyBootstrapInitializationProbe(probe));
   assert.throws(() => verifyBootstrapInitializationProbe({
     ...probe,
     expectedDatabasesAbsent: false,
   }));
+  for (const invalidProbe of [
+    { ...probe, databaseNames: ["postgres", "template0", "template1", "application"] },
+    { ...probe, unexpectedRoleCount: 1 },
+    { ...probe, unexpectedSchemaCount: 1 },
+    { ...probe, unexpectedObjectCount: 1 },
+  ]) {
+    assert.throws(() => verifyBootstrapInitializationProbe(invalidProbe));
+  }
+  assert.throws(() => parseBootstrapInitializationProbe(JSON.stringify({
+    ...probe,
+    clusterIdentity: "0",
+  })));
   assert.throws(() => parseBootstrapInitializationProbe(JSON.stringify({
     ...probe,
     extra: true,
   })));
+});
+
+test("bootstrap readiness ignores temporary initialization server until final PID 1 and loopback readiness", async () => {
+  const identity = parseDockerContainerId("e".repeat(64));
+  const commands: string[][] = [];
+  let processChecks = 0;
+  let readinessChecks = 0;
+  const docker = new DockerCommandAdapter(async (_executable, args) => {
+    commands.push([...args]);
+    if (args.at(-2) === "cat" && args.at(-1) === "/proc/1/comm") {
+      processChecks += 1;
+      return {
+        exitCode: 0,
+        stdout: processChecks === 1 ? "bash\n" : "postgres\n",
+      };
+    }
+    if (args.includes("pg_isready")) {
+      readinessChecks += 1;
+      return {
+        exitCode: readinessChecks === 1 ? 1 : 0,
+        stdout: "",
+      };
+    }
+    throw new Error("unexpected bootstrap readiness command");
+  }, safeEnvironment());
+
+  await docker.waitForBootstrapReady(identity);
+
+  assert.equal(processChecks, 3);
+  assert.equal(readinessChecks, 2);
+  const readinessCommands = commands.filter((args) => args.includes("pg_isready"));
+  assert.equal(readinessCommands.every((args) =>
+    args.includes("-h") && args[args.indexOf("-h") + 1] === "127.0.0.1"
+  ), true);
+  assert.deepEqual(commands.map((args) =>
+    args.includes("pg_isready") ? "readiness" : args.at(-1)
+  ), [
+    "/proc/1/comm",
+    "/proc/1/comm",
+    "readiness",
+    "/proc/1/comm",
+    "readiness",
+  ]);
+});
+
+test("bootstrap none-network attestation distinguishes never-started and running Docker shapes", () => {
+  const neverStarted = dockerNoneNetworkInspection();
+  assert.equal(verifyBootstrapNoneNetworkAttachment({ none: neverStarted }, false), true);
+
+  const running = {
+    ...neverStarted,
+    NetworkID: "2".repeat(64),
+    EndpointID: "3".repeat(64),
+  };
+  assert.equal(verifyBootstrapNoneNetworkAttachment({ none: running }, true), true);
+  const container = {
+    Id: "a".repeat(64),
+    NetworkSettings: { Networks: { none: running } },
+  };
+  assert.doesNotThrow(() => verifyBootstrapNoneNetworkInspection(container, {
+    Id: running.NetworkID,
+    Name: "none",
+    Created: "2026-12-12T23:53:13.899190544Z",
+    Driver: "null",
+    Scope: "local",
+    Internal: false,
+    Containers: {
+      [container.Id]: { EndpointID: running.EndpointID },
+    },
+  }));
+  assert.throws(() => verifyBootstrapNoneNetworkInspection(container, {
+    Id: "4".repeat(64),
+    Name: "none",
+    Created: "2026-12-12T23:53:13.899190544Z",
+    Driver: "null",
+    Scope: "local",
+    Internal: false,
+    Containers: null,
+  }));
+  for (const invalidNetwork of [
+    { Driver: "bridge" },
+    { Scope: "swarm" },
+    { Internal: true },
+  ]) {
+    assert.throws(() => verifyBootstrapNoneNetworkInspection(container, {
+      Id: running.NetworkID,
+      Name: "none",
+      Created: "2026-12-12T23:53:13.899190544Z",
+      Driver: "null",
+      Scope: "local",
+      Internal: false,
+      Containers: null,
+      ...invalidNetwork,
+    }));
+  }
+  assert.throws(() => verifyBootstrapNoneNetworkInspection(container, {
+    Id: running.NetworkID,
+    Name: "none",
+    Created: "2026-12-12T23:53:13.899190544Z",
+    Driver: "null",
+    Scope: "local",
+    Internal: false,
+    Containers: {
+      [container.Id]: { EndpointID: "4".repeat(64) },
+    },
+  }));
+
+  const missingNetworkId: Record<string, unknown> = { ...running };
+  delete missingNetworkId.NetworkID;
+  const missingEndpointId: Record<string, unknown> = { ...running };
+  delete missingEndpointId.EndpointID;
+  const verifyMalformedRunningNetwork = (network: unknown) =>
+    verifyBootstrapNoneNetworkAttachment(
+      { none: network } as unknown as DockerContainerInspection["NetworkSettings"]["Networks"],
+      true,
+    );
+  for (const invalid of [
+    { ...running, NetworkID: "" },
+    { ...running, EndpointID: "bad" },
+    missingNetworkId,
+    missingEndpointId,
+    { ...running, NetworkID: "A".repeat(64) },
+    { ...running, EndpointID: "4".repeat(63) },
+    { ...running, IPAddress: "127.0.0.1" },
+    { ...running, Gateway: "127.0.0.1" },
+    { ...running, IPv6Address: "fd00::1" },
+    { ...running, IPPrefixLen: 1 },
+    { ...running, GwPriority: 1 },
+    { ...running, Aliases: ["unexpected"] },
+    { ...running, Links: ["unexpected"] },
+    { ...running, DriverOpts: { route: "unexpected" } },
+    { ...running, Routes: [] },
+  ]) {
+    assert.equal(verifyMalformedRunningNetwork(invalid), false);
+  }
+  assert.equal(
+    verifyBootstrapNoneNetworkAttachment({
+      none: running,
+      bridge: running,
+    }, true),
+    false,
+  );
+  assert.equal(verifyBootstrapNoneNetworkAttachment({ none: running }, false), false);
+  assert.equal(
+    verifyBootstrapNoneNetworkAttachment({
+      none: { ...neverStarted, NetworkID: "5".repeat(64) },
+    }, false),
+    false,
+  );
 });
 
 test("bootstrap attestation enforces the exact capability allowlist and stages secrets before gosu", async () => {
@@ -2207,6 +2546,36 @@ test("bootstrap attestation enforces the exact capability allowlist and stages s
   assert.deepEqual(exactCapabilities.HostConfig.CapAdd, ["CHOWN", "SETGID", "SETUID"]);
   assert.doesNotThrow(() =>
     verifyBootstrapContainerInspection(spec, exactCapabilities, postgresImage())
+  );
+  const runningHelper = cloneContainer();
+  runningHelper.State = {
+    Running: true,
+    Status: "running",
+    StartedAt: "2026-12-12T23:54:00.000Z",
+    FinishedAt: "0001-01-01T00:00:00Z",
+    ExitCode: 0,
+    OOMKilled: false,
+  };
+  Object.assign(
+    runningHelper.NetworkSettings.Networks!.none!,
+    runningDockerNoneNetworkInspection(),
+  );
+  assert.doesNotThrow(() =>
+    verifyBootstrapContainerInspection(spec, runningHelper, postgresImage(), true)
+  );
+  const runningHelperWithPort = cloneContainer();
+  runningHelperWithPort.State = runningHelper.State;
+  Object.assign(
+    runningHelperWithPort.NetworkSettings.Networks!.none!,
+    runningDockerNoneNetworkInspection(),
+  );
+  runningHelperWithPort.NetworkSettings.Ports = { "5432/tcp": [{
+    HostIp: "127.0.0.1",
+    HostPort: "5432",
+  }] };
+  assert.throws(
+    () => verifyBootstrapContainerInspection(spec, runningHelperWithPort, postgresImage(), true),
+    /strict configuration attestation/,
   );
   const dockerReportedCapabilities = cloneContainer();
   dockerReportedCapabilities.HostConfig.CapAdd = [
@@ -2786,6 +3155,402 @@ test("recover-bootstrap resumes the recorded integration container after read-on
   const mutationsBeforeRepeat = [...checkpoint.docker.mutations];
   await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint), /checkpoint|partial|recovery/i);
   assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeRepeat);
+});
+
+test("running-helper recovery proves clean state, reuses the live helper, and leaves it intact", async (t) => {
+  const checkpoint = await createRunningBootstrapCheckpoint();
+  t.after(checkpoint.cleanup);
+  const persistedBeforePreflight = readFileSync(
+    join(checkpoint.stateDirectory, "bootstrap-state.json"),
+    "utf8",
+  );
+  const preflight = await runCheckRunningBootstrapRecoveryCli(checkpoint);
+  assert.equal(preflight.exitCode, 0, preflight.errors.join("\n"));
+  assert.deepEqual(checkpoint.docker.mutations, []);
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+  assert.equal(checkpoint.docker.execCalls.length, 1);
+  assert.equal(
+    checkpoint.docker.execCalls[0]!.join(" ").includes("expectedDatabasesAbsent"),
+    true,
+  );
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8"),
+    persistedBeforePreflight,
+  );
+
+  const stateBefore = parseBootstrapStateManifest(JSON.parse(persistedBeforePreflight));
+  const helperId = stateBefore.targets[0]!.bootstrapContainerId!;
+  const report = await recoverRunningBootstrapCheckpoint(checkpoint);
+  assert.equal(report.command, "recover-running-bootstrap");
+  assert.equal(report.status, "partial");
+  assert.equal(report.manifest.currentStage, "bootstrap-retired");
+  assert.equal(report.manifest.failureStage, "bootstrap-retired");
+  assert.equal(report.manifest.targets[0]!.clusterIdentity, checkpoint.docker.clusterIdentity);
+  assert.ok(report.manifest.targets[0]!.bootstrapRecoveryVerifiedAt);
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+  assert.deepEqual(checkpoint.docker.bootstrapCreatePurposes, []);
+  assert.equal(checkpoint.docker.bootstrapContainers.get(helperId)!.State.Running, true);
+  assert.equal(
+    checkpoint.docker.execCalls.filter((args) =>
+      args.includes(bootstrapSqlTmpfsPath)
+    ).length,
+    1,
+  );
+
+  const execCallsBeforeRepeat = [...checkpoint.docker.execCalls];
+  await assert.rejects(() => recoverRunningBootstrapCheckpoint(checkpoint));
+  assert.deepEqual(checkpoint.docker.execCalls, execCallsBeforeRepeat);
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+});
+
+test("running-helper recovery is available through its separately authorized CLI command", async (t) => {
+  const checkpoint = await createRunningBootstrapCheckpoint();
+  t.after(checkpoint.cleanup);
+  const result = await runRunningBootstrapRecoveryCli(checkpoint);
+  assert.equal(result.exitCode, 0, result.errors.join("\n"));
+  const report = JSON.parse(result.outputs[0]!) as {
+    command: string;
+    status: string;
+  };
+  assert.equal(report.command, "recover-running-bootstrap");
+  assert.equal(report.status, "partial");
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+});
+
+test("running-helper continuation preflights read-only and completes integration plus rehearsal", async (t) => {
+  const checkpoint = await createRunningBootstrapCheckpoint();
+  t.after(checkpoint.cleanup);
+  const retired = await recoverRunningBootstrapCheckpoint(checkpoint);
+  assert.equal(retired.manifest.currentStage, "bootstrap-retired");
+  const stateBeforePreflight = readFileSync(
+    join(checkpoint.stateDirectory, "bootstrap-state.json"),
+    "utf8",
+  );
+  const preflight = await runCheckRunningBootstrapContinuationCli(checkpoint);
+  assert.equal(preflight.exitCode, 0, preflight.errors.join("\n"));
+  assert.equal(
+    readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8"),
+    stateBeforePreflight,
+  );
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+
+  const continuation = await runContinueRunningBootstrapCli(checkpoint);
+  assert.equal(continuation.exitCode, 0, continuation.errors.join("\n"));
+  const report = JSON.parse(continuation.outputs[0]!) as {
+    command: string;
+    status: string;
+    manifest: BootstrapStateManifest;
+    secretState: SecretStateManifest;
+  };
+  assert.equal(report.command, "continue-running-bootstrap-recovery");
+  assert.equal(report.status, "complete");
+  assert.equal(report.manifest.status, "complete");
+  assert.equal(report.secretState.status, "complete");
+  assert.ok(report.manifest.targets.every((entry) => entry.readyAt !== undefined));
+  assert.deepEqual(
+    report.manifest.targets.map((entry) => entry.purpose),
+    ["integration", "rehearsal"],
+  );
+  assert.equal(checkpoint.docker.bootstrapContainers.size, 0);
+  assert.equal(checkpoint.docker.bootstrapCreatePurposes.length, 1);
+  assert.equal(checkpoint.docker.bootstrapCreatePurposes[0], "rehearsal");
+  assert.equal(
+    checkpoint.docker.execCalls.filter((args) => args.includes(bootstrapSqlTmpfsPath)).length,
+    2,
+  );
+  assert.equal(
+    checkpoint.docker.execCalls.filter((args) =>
+      args.join(" ").includes("ALTER ROLE postgres NOLOGIN PASSWORD NULL")
+    ).length,
+    2,
+  );
+  for (const target of report.manifest.targets) {
+    assert.throws(() => lstatSync(target.bootstrapSecretDirectory!), /ENOENT/);
+    assert.equal(
+      lstatSync(join(target.secretDirectory!, "application", "connection.json")).isFile(),
+      true,
+    );
+  }
+  const publicOutput = continuation.outputs.join("\n");
+  assert.equal(publicOutput.includes("databaseUrl"), false);
+  assert.equal(publicOutput.includes("SECRET_OUTPUT"), false);
+  assert.equal(publicOutput.includes("postgresql://"), false);
+
+  const mutationsBeforeRepeat = [...checkpoint.docker.mutations];
+  await assert.rejects(() => continueRunningBootstrapCheckpoint(checkpoint));
+  assert.deepEqual(checkpoint.docker.mutations, mutationsBeforeRepeat);
+});
+
+test("running-helper continuation rejects missing durable retirement or database evidence without mutation", async (t) => {
+  for (const field of ["bootstrapRetiredAt", "databaseVerifiedAt"] as const) {
+    const checkpoint = await createRunningBootstrapCheckpoint();
+    t.after(checkpoint.cleanup);
+    await recoverRunningBootstrapCheckpoint(checkpoint);
+    const statePath = join(checkpoint.stateDirectory, "bootstrap-state.json");
+    const mutationsBefore = [...checkpoint.docker.mutations];
+    updateJsonFile(statePath, (value) => {
+      const targets = value.targets as Array<Record<string, unknown>>;
+      delete targets[0]![field];
+    });
+    const result = await runCheckRunningBootstrapContinuationCli(checkpoint);
+    assert.notEqual(result.exitCode, 0, field);
+    assert.deepEqual(checkpoint.docker.mutations, mutationsBefore, field);
+    assert.deepEqual(checkpoint.docker.startRequests, [], field);
+    assert.deepEqual(checkpoint.docker.removedBootstrapIds, [], field);
+  }
+});
+
+test("running-helper continuation rejects replaced helper and unrelated volume attachments read-only", async (t) => {
+  for (const change of ["helper-id", "volume-attachment"] as const) {
+    const checkpoint = await createRunningBootstrapCheckpoint();
+    t.after(checkpoint.cleanup);
+    await recoverRunningBootstrapCheckpoint(checkpoint);
+    const state = parseBootstrapStateManifest(
+      JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+    );
+    if (change === "helper-id") {
+      checkpoint.docker.bootstrapContainers.get(
+        state.targets[0]!.bootstrapContainerId!,
+      )!.Id = "f".repeat(64);
+    } else {
+      checkpoint.docker.volumeAttachmentOverride = [
+        state.targets[0]!.containerId,
+        state.targets[0]!.bootstrapContainerId!,
+        "f".repeat(64),
+      ];
+    }
+    const mutationsBefore = [...checkpoint.docker.mutations];
+    const result = await runCheckRunningBootstrapContinuationCli(checkpoint);
+    assert.notEqual(result.exitCode, 0, change);
+    assert.deepEqual(checkpoint.docker.mutations, mutationsBefore, change);
+    assert.deepEqual(checkpoint.docker.startRequests, [], change);
+    assert.deepEqual(checkpoint.docker.removedBootstrapIds, [], change);
+  }
+});
+
+test("running-helper continuation resumes interrupted stop and removal without repeating SQL", async (t) => {
+  for (const operation of ["stop", "remove"] as const) {
+    const checkpoint = await createRunningBootstrapCheckpoint();
+    t.after(checkpoint.cleanup);
+    await recoverRunningBootstrapCheckpoint(checkpoint);
+    if (operation === "stop") {
+      checkpoint.docker.loseBootstrapStopResponse = true;
+    } else {
+      checkpoint.docker.loseBootstrapRemoveResponse = true;
+    }
+    await assert.rejects(() => continueRunningBootstrapCheckpoint(checkpoint));
+    const interrupted = parseBootstrapStateManifest(
+      JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+    );
+    assert.equal(
+      interrupted.currentStage,
+      operation === "stop" ? "bootstrap-stop-intent" : "bootstrap-remove-intent",
+    );
+    assert.equal(interrupted.uncertain, true);
+    const initializationCallsBeforeResume = checkpoint.docker.execCalls.filter((args) =>
+      args.includes(bootstrapSqlTmpfsPath)
+    ).length;
+    const retirementCallsBeforeResume = checkpoint.docker.execCalls.filter((args) =>
+      args.join(" ").includes("ALTER ROLE postgres NOLOGIN PASSWORD NULL")
+    ).length;
+
+    const report = await continueRunningBootstrapCheckpoint(checkpoint);
+    assert.equal(report.status, "complete", operation);
+    assert.equal(
+      checkpoint.docker.execCalls.filter((args) => args.includes(bootstrapSqlTmpfsPath)).length,
+      initializationCallsBeforeResume + 1,
+      operation,
+    );
+    assert.equal(
+      checkpoint.docker.execCalls.filter((args) =>
+        args.join(" ").includes("ALTER ROLE postgres NOLOGIN PASSWORD NULL")
+      ).length,
+      retirementCallsBeforeResume + 1,
+      operation,
+    );
+    assert.equal(checkpoint.docker.bootstrapContainers.size, 0);
+  }
+});
+
+test("running-helper continuation reconciles a lost final-start response without a duplicate start", async (t) => {
+  const checkpoint = await createRunningBootstrapCheckpoint();
+  t.after(checkpoint.cleanup);
+  const retired = await recoverRunningBootstrapCheckpoint(checkpoint);
+  const integrationContainerId = retired.manifest.targets[0]!.containerId;
+  checkpoint.docker.loseResponseAt = "final:start";
+  await assert.rejects(() => continueRunningBootstrapCheckpoint(checkpoint));
+  const interrupted = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.equal(interrupted.currentStage, "final-start-intent");
+  assert.equal(interrupted.uncertain, true);
+  const integrationStartCountBeforeResume = checkpoint.docker.startRequests.filter((identity) =>
+    identity === integrationContainerId
+  ).length;
+  checkpoint.docker.loseResponseAt = undefined;
+
+  const report = await continueRunningBootstrapCheckpoint(checkpoint);
+  assert.equal(report.status, "complete");
+  assert.equal(
+    checkpoint.docker.startRequests.filter((identity) => identity === integrationContainerId).length,
+    integrationStartCountBeforeResume,
+  );
+  assert.equal(
+    checkpoint.docker.execCalls.filter((args) => args.includes(bootstrapSqlTmpfsPath)).length,
+    2,
+  );
+});
+
+test("running-helper continuation resumes when bootstrap-secret deletion committed before its checkpoint", async (t) => {
+  const checkpoint = await createRunningBootstrapCheckpoint();
+  t.after(checkpoint.cleanup);
+  const retired = await recoverRunningBootstrapCheckpoint(checkpoint);
+  const bootstrapDirectory = retired.manifest.targets[0]!.bootstrapSecretDirectory!;
+  const applicationCredential = join(
+    retired.manifest.targets[0]!.secretDirectory!,
+    "application",
+    "connection.json",
+  );
+  let interruptOnce = true;
+  await assert.rejects(() => continueRunningBootstrapCheckpoint(checkpoint, {
+    manifestWriteObserver: (manifest) => {
+      if (manifest.currentStage === "secret-source-deleted" && interruptOnce) {
+        interruptOnce = false;
+        throw new Error("mocked interruption after bootstrap source removal");
+      }
+    },
+  }));
+  const interrupted = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.equal(interrupted.currentStage, "secret-source-delete-intent");
+  assert.equal(interrupted.uncertain, true);
+  assert.throws(() => lstatSync(bootstrapDirectory), /ENOENT/);
+  assert.equal(lstatSync(applicationCredential).isFile(), true);
+
+  const report = await continueRunningBootstrapCheckpoint(checkpoint);
+  assert.equal(report.status, "complete");
+  assert.throws(() => lstatSync(bootstrapDirectory), /ENOENT/);
+  assert.equal(lstatSync(applicationCredential).isFile(), true);
+  assert.equal(
+    checkpoint.docker.execCalls.filter((args) => args.includes(bootstrapSqlTmpfsPath)).length,
+    2,
+  );
+});
+
+test("running-helper recovery rejects application state and contradictory initialization evidence read-only", async (t) => {
+  const scenarios: Array<{
+    label: string;
+    mutate: (probe: Record<string, unknown>) => void;
+  }> = [
+    { label: "existing app database", mutate: (probe) => {
+      probe.databaseNames = ["postgres", "template0", "template1", "cyberconnect_test"];
+    } },
+    { label: "existing app role", mutate: (probe) => {
+      probe.unexpectedRoleCount = 1;
+    } },
+    { label: "unexpected schema", mutate: (probe) => {
+      probe.unexpectedSchemaCount = 1;
+    } },
+    { label: "unexpected object", mutate: (probe) => {
+      probe.unexpectedObjectCount = 1;
+    } },
+    { label: "application database probe", mutate: (probe) => {
+      probe.expectedDatabasesAbsent = false;
+    } },
+    { label: "unusable bootstrap role", mutate: (probe) => {
+      probe.bootstrapPasswordPresent = false;
+    } },
+    { label: "invalid cluster identity", mutate: (probe) => {
+      probe.clusterIdentity = "0";
+    } },
+  ];
+  for (const scenario of scenarios) {
+    const checkpoint = await createRunningBootstrapCheckpoint();
+    t.after(checkpoint.cleanup);
+    const probe = JSON.parse(checkpoint.docker.initializationProbeOutput) as Record<string, unknown>;
+    scenario.mutate(probe);
+    checkpoint.docker.initializationProbeOutput = JSON.stringify(probe);
+    const stateBefore = readFileSync(
+      join(checkpoint.stateDirectory, "bootstrap-state.json"),
+      "utf8",
+    );
+    await assert.rejects(
+      () => recoverRunningBootstrapCheckpoint(checkpoint),
+      (error: unknown) =>
+        error instanceof Error &&
+        !error.message.includes("SECRET_OUTPUT") &&
+        !error.message.includes("postgresql://"),
+      scenario.label,
+    );
+    assert.deepEqual(checkpoint.docker.mutations, [], scenario.label);
+    assert.deepEqual(checkpoint.docker.startRequests, [], scenario.label);
+    assert.deepEqual(checkpoint.docker.removedBootstrapIds, [], scenario.label);
+    assert.equal(
+      checkpoint.docker.execCalls.some((args) => args.includes(bootstrapSqlTmpfsPath)),
+      false,
+      scenario.label,
+    );
+    assert.equal(
+      readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8"),
+      stateBefore,
+      scenario.label,
+    );
+  }
+});
+
+test("running-helper recovery rejects restarted or replaced helpers before mutation", async (t) => {
+  for (const change of ["restart-count", "container-id"] as const) {
+    const checkpoint = await createRunningBootstrapCheckpoint();
+    t.after(checkpoint.cleanup);
+    const state = parseBootstrapStateManifest(
+      JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+    );
+    const helperId = state.targets[0]!.bootstrapContainerId!;
+    const helper = checkpoint.docker.bootstrapContainers.get(helperId)!;
+    if (change === "restart-count") {
+      helper.RestartCount = 1;
+    } else {
+      helper.Id = "f".repeat(64);
+    }
+
+    await assert.rejects(() => recoverRunningBootstrapCheckpoint(checkpoint));
+    assert.deepEqual(checkpoint.docker.startRequests, []);
+    assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+    assert.equal(
+      checkpoint.docker.execCalls.some((args) => args.includes(bootstrapSqlTmpfsPath)),
+      false,
+    );
+  }
+});
+
+test("interrupted running-helper recovery persists uncertain SQL intent and cannot duplicate initialization", async (t) => {
+  const checkpoint = await createRunningBootstrapCheckpoint();
+  t.after(checkpoint.cleanup);
+  checkpoint.docker.failExecAt = "bootstrap:sql";
+
+  await assert.rejects(() => recoverRunningBootstrapCheckpoint(checkpoint));
+  const interrupted = parseBootstrapStateManifest(
+    JSON.parse(readFileSync(join(checkpoint.stateDirectory, "bootstrap-state.json"), "utf8")),
+  );
+  assert.equal(interrupted.currentStage, "bootstrap-running");
+  assert.equal(interrupted.failureStage, "bootstrap-running");
+  assert.equal(interrupted.uncertain, true);
+  assert.ok(interrupted.targets[0]!.bootstrapRecoveryVerifiedAt);
+  assert.ok(interrupted.targets[0]!.clusterIdentity);
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
+  const execCallsBeforeRepeat = [...checkpoint.docker.execCalls];
+
+  await assert.rejects(() => recoverRunningBootstrapCheckpoint(checkpoint));
+  assert.deepEqual(checkpoint.docker.execCalls, execCallsBeforeRepeat);
+  assert.deepEqual(checkpoint.docker.startRequests, []);
+  assert.deepEqual(checkpoint.docker.removedBootstrapIds, []);
 });
 
 test("repair-bootstrap-start-failure replaces only the recorded failed helper", async (t) => {
@@ -5129,6 +5894,10 @@ test("recover-bootstrap probes for clean initialization before bootstrap SQL", a
     bootstrapPasswordPresent: true,
     expectedDatabasesAbsent: false,
     expectedRolesAbsent: true,
+    databaseNames: ["postgres", "template0", "template1"],
+    unexpectedRoleCount: 0,
+    unexpectedSchemaCount: 0,
+    unexpectedObjectCount: 0,
   });
 
   await assert.rejects(() => recoverBootstrapCheckpoint(checkpoint));
@@ -5207,7 +5976,8 @@ test("recover-bootstrap persists failure checkpoints and fails closed on ambigui
         docker.failExecAt = "bootstrap:sql";
       },
       stage: "bootstrap-running",
-      uncertain: false,
+      uncertain: true,
+      retryMustFailClosed: true,
     },
     {
       name: "database verification failure",
@@ -5857,7 +6627,7 @@ test("bootstrap failure injection preserves partial state and stops subsequent m
       name: "database initialization",
       failExecAt: "bootstrap:sql",
       stage: "bootstrap-running",
-      uncertain: false,
+      uncertain: true,
     },
     {
       name: "database verification",
@@ -7821,6 +8591,79 @@ test("Docker network inspection validates its Created timestamp", async () => {
       /network inspection is malformed/,
     );
   }
+});
+
+test("DockerCommandAdapter inspects only the built-in none network with a fixed identity", async () => {
+  const endpointId = "d".repeat(64);
+  const networkId = "c".repeat(64);
+  const response = {
+    Id: networkId,
+    Name: "none",
+    Created: "2026-12-12T23:53:13.899190544Z",
+    Driver: "null",
+    Scope: "local",
+    Internal: false,
+    Labels: null,
+    Containers: {
+      ["a".repeat(64)]: { EndpointID: endpointId },
+    },
+  };
+  const calls: string[][] = [];
+  let output = JSON.stringify(response);
+  const adapter = new DockerCommandAdapter(async (_executable, args) => {
+    calls.push([...args]);
+    return { exitCode: 0, stdout: output };
+  }, safeEnvironment());
+
+  assert.deepEqual(await adapter.inspectBuiltinNoneNetwork(), response);
+  assert.deepEqual(calls, [[
+    "network",
+    "inspect",
+    "--format",
+    "{{json .}}",
+    "none",
+  ]]);
+  await assert.rejects(() => adapter.inspectNetwork("none"), /network name is invalid/);
+  assert.equal(calls.length, 1);
+  const container = {
+    Id: "a".repeat(64),
+    NetworkSettings: {
+      Networks: {
+        none: {
+          ...dockerNoneNetworkInspection(),
+          NetworkID: networkId,
+          EndpointID: endpointId,
+        },
+      },
+    },
+  };
+  assert.doesNotThrow(() => verifyBootstrapNoneNetworkInspection(container, response));
+  assert.throws(() => verifyBootstrapNoneNetworkInspection(container, {
+    ...response,
+    Name: "other",
+  }));
+  assert.throws(() => verifyBootstrapNoneNetworkInspection(container, {
+    ...response,
+    Id: "e".repeat(64),
+  }));
+  assert.throws(() => verifyBootstrapNoneNetworkInspection(container, {
+    ...response,
+    Containers: {
+      ["a".repeat(64)]: { EndpointID: "f".repeat(64) },
+    },
+  }));
+  for (const invalid of [
+    "[]",
+    "not-json",
+    JSON.stringify({ ...response, Created: "not-a-timestamp" }),
+  ]) {
+    output = invalid;
+    await assert.rejects(() => adapter.inspectBuiltinNoneNetwork());
+  }
+  assert.throws(() => verifyBootstrapNoneNetworkInspection(container, {
+    ...response,
+    Driver: "bridge",
+  }));
 });
 
 test("partial manifest preserves a network ID while its inspected Created timestamp is pending", async (t) => {

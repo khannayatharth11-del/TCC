@@ -255,6 +255,43 @@ if tmpfs != expected_tmpfs:
     raise SystemExit("probe tmpfs configuration attestation failed")
 ' "$image" "$gid" "$storage" "$probe_id" "$temp_dir" "$volume_name" "$wrapper" || exit 1
 capabilities=$(docker inspect --format '{{json .HostConfig.CapAdd}}' "$container_name")
+none_network_inspection=$(docker network inspect --format '{{json .}}' none) || {
+  printf 'Could not inspect Docker built-in none-network identity.\n' >&2
+  exit 1
+}
+running_inspection=$(docker inspect --format '{{json .}}' "$container_name" 2>/dev/null) || {
+  printf 'Could not read the running bootstrap inspection.\n' >&2
+  exit 1
+}
+printf '%s\n%s\n' "$running_inspection" "$none_network_inspection" | (
+  cd -- "$repo_root"
+  "$tsx" --eval '
+    import { readFileSync } from "node:fs";
+    import {
+      verifyBootstrapNoneNetworkAttachment,
+      verifyBootstrapNoneNetworkInspection,
+    } from "./scripts/postgres-test-provisioner.ts";
+    const [containerJson, networkJson] = readFileSync(0, "utf8").trim().split("\n");
+    const container = JSON.parse(containerJson);
+    const network = JSON.parse(networkJson);
+    const ports = container.NetworkSettings?.Ports;
+    if (
+      container.HostConfig?.NetworkMode !== "none" ||
+      !verifyBootstrapNoneNetworkAttachment(container.NetworkSettings?.Networks, true) ||
+      Object.values(ports ?? {}).some((bindings) => bindings !== null && bindings.length > 0) ||
+      Object.values(container.HostConfig?.PortBindings ?? {}).some((bindings) => bindings !== null && bindings.length > 0)
+    ) {
+      process.stderr.write("Running none-network attestation failed.\n");
+      process.exit(1);
+    }
+    try {
+      verifyBootstrapNoneNetworkInspection(container, network);
+    } catch {
+      process.stderr.write("Built-in none-network identity attestation failed.\n");
+      process.exit(1);
+    }
+  ' || exit 1
+) || exit 1
 printf 'Verified Docker bootstrap capability report: %s\n' "$capabilities"
 
 ready=0

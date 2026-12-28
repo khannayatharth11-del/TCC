@@ -98,6 +98,55 @@ attested, never-started bootstrap helper. All ordinary provisioning and
 rehearsal attestations retain the single-container attachment requirement.
 Ordinary `bootstrap` never resumes a partial state.
 
+The separate recovery path for the recorded helper that is already running is:
+
+```sh
+npm run test:postgres:provision -- check-running-bootstrap-recovery \
+  --state-dir /absolute/path/to/private-state
+
+npm run test:postgres:provision -- recover-running-bootstrap \
+  --state-dir /absolute/path/to/private-state
+```
+
+Both commands require an interactive, fresh exclusive-daemon confirmation.
+The check performs read-only Docker and SQL attestations. Recovery repeats the
+attestations, verifies the empty bootstrap database state and cluster identity,
+persists that proof and an uncertain SQL-intent checkpoint before initializing,
+then verifies database creation and retires the bootstrap login. It stops at a
+durable `bootstrap-retired` checkpoint so the follow-on destructive lifecycle
+is a separate, explicit operator action.
+
+To preflight and continue from that exact retired checkpoint:
+
+```sh
+npm run test:postgres:provision -- check-running-bootstrap-continuation \
+  --state-dir /absolute/path/to/private-state
+
+npm run test:postgres:provision -- continue-running-bootstrap-recovery \
+  --state-dir /absolute/path/to/private-state
+```
+
+Both commands require fresh interactive exclusive-daemon authorization. The
+preflight verifies persisted ownership, protected secret metadata, pinned
+images, the exact recorded helper and final target, database verification,
+retirement state, and exclusive volume attachment. Continuation does not
+reinitialize either database or rerun retirement SQL. It persists stop/remove,
+bootstrap-secret deletion, and final-start intent checkpoints; it stops and
+removes only the attested helper ID, preserves the existing database volume and
+application credential sources, re-attests the final target, then resumes the
+existing rehearsal workflow. Interrupted stop, remove, secret deletion, and
+final start operations are reconciled only against their exact intent
+checkpoint and recorded IDs. Unexpected replacements, attachments, missing
+database/retirement evidence, or ambiguous state fail closed without adopting
+or cleaning up other resources.
+
+If the recorded helper is already stopped or removed, continuation relies on
+the durable database-verification and retirement checkpoints written only
+after their SQL checks succeeded, then verifies them again through the final
+target once it is running. An interrupted or uncertain SQL-initialization or
+retirement stage is not eligible for continuation and must not be retried
+automatically. Continuation never removes or recreates the database volume.
+
 To run the same recovery preflight without starting or changing anything:
 
 ```sh

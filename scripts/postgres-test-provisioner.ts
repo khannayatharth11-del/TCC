@@ -44,6 +44,7 @@ import {
 } from "../server/postgres-test-safety";
 
 const dockerTimeoutMs = 10_000;
+const bootstrapReadyTimeoutMs = 180_000;
 const dockerMaxBufferBytes = 1024 * 1024;
 const dockerZeroTimestamp = "0001-01-01T00:00:00Z";
 const postgresDataDirectory = "/var/lib/postgresql/18/docker";
@@ -223,6 +224,8 @@ export interface DockerBootstrapAdapter extends DockerProvisioningAdapter {
   removeContainer(identity: DockerContainerId): Promise<void>;
   execContainer(identity: DockerContainerId, args: readonly string[]): Promise<string>;
   waitForReady(identity: DockerContainerId): Promise<void>;
+  waitForBootstrapReady(identity: DockerContainerId): Promise<void>;
+  inspectBuiltinNoneNetwork?(): Promise<DockerNetworkInspection>;
 }
 
 function isDockerProvisioningAdapter(
@@ -277,7 +280,9 @@ export function isDockerBootstrapAdapter(
     "execContainer" in adapter &&
     typeof adapter.execContainer === "function" &&
     "waitForReady" in adapter &&
-    typeof adapter.waitForReady === "function";
+    typeof adapter.waitForReady === "function" &&
+    "waitForBootstrapReady" in adapter &&
+    typeof adapter.waitForBootstrapReady === "function";
 }
 
 export interface DockerDaemonReport {
@@ -389,8 +394,11 @@ export type BootstrapStage =
   | "database-verified"
   | "bootstrap-retirement-intent"
   | "bootstrap-retired"
+  | "bootstrap-stop-intent"
   | "bootstrap-stopped"
+  | "bootstrap-remove-intent"
   | "bootstrap-removed"
+  | "secret-source-delete-intent"
   | "secret-source-deleted"
   | "final-start-intent"
   | "final-running"
@@ -453,6 +461,7 @@ export interface BootstrapTargetState {
   readonly compatibilityVerifiedAt?: string;
   readonly bootstrapCreatedAt?: string;
   readonly bootstrapStartedAt?: string;
+  readonly bootstrapRecoveryVerifiedAt?: string;
   readonly databaseInitializedAt?: string;
   readonly databaseVerifiedAt?: string;
   readonly bootstrapRetiredAt?: string;
@@ -568,8 +577,10 @@ export interface BootstrapProvisioningReport {
   readonly command:
     | "bootstrap"
     | "recover-bootstrap"
+    | "recover-running-bootstrap"
+    | "continue-running-bootstrap-recovery"
     | "repair-bootstrap-start-failure";
-  readonly status: "complete";
+  readonly status: "complete" | "partial";
   readonly daemonId: string;
   readonly bootstrapStatePath: string;
   readonly secretStatePath: string;
@@ -1170,6 +1181,70 @@ export function verifyDatabaseInitialization(
   }
 }
 
+function buildBootstrapContinuationDatabaseVerificationSql(
+  target: Pick<BootstrapTargetState, "databaseName" | "roleName">,
+  otherDatabaseName: string,
+  clusterIdentity: string,
+): string {
+  const database = quoteSqlLiteral(target.databaseName);
+  const role = quoteSqlLiteral(target.roleName);
+  const otherDatabase = quoteSqlLiteral(otherDatabaseName);
+  const identity = quoteSqlLiteral(clusterIdentity);
+  return [
+    "SELECT json_build_object(",
+    `'clusterIdentity', ${identity},`,
+    `'databaseName', (SELECT datname FROM pg_catalog.pg_database WHERE datname=${database}),`,
+    `'roleName', (SELECT rolname FROM pg_catalog.pg_roles WHERE rolname=${role}),`,
+    `'ownerName', (SELECT pg_catalog.pg_get_userbyid(datdba) FROM pg_catalog.pg_database WHERE datname=${database}),`,
+    "'roleAttributes', (SELECT json_build_object(",
+    "'login', rolcanlogin, 'superuser', rolsuper, 'createDatabase', rolcreatedb,",
+    "'createRole', rolcreaterole, 'replication', rolreplication,",
+    "'bypassRls', rolbypassrls, 'inherit', rolinherit",
+    `) FROM pg_catalog.pg_roles WHERE rolname=${role}),`,
+    `'publicConnect', COALESCE((SELECT bool_or(grantee=0 AND privilege_type='CONNECT') FROM pg_catalog.pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a WHERE d.datname=${database}), false),`,
+    `'roleConnect', has_database_privilege(${role}, ${database}, 'CONNECT'),`,
+    `'otherDatabaseConnect', COALESCE((SELECT has_database_privilege(${role}, datname, 'CONNECT') FROM pg_catalog.pg_database WHERE datname=${otherDatabase}), false),`,
+    `'unrelatedDatabaseConnect', COALESCE((SELECT bool_or(has_database_privilege(${role}, datname, 'CONNECT')) FROM pg_catalog.pg_database WHERE datname NOT IN (${database}, ${otherDatabase})), false)`,
+    ")::text;",
+  ].join("\n");
+}
+
+export function parsePostgresSystemIdentifier(output: string): string {
+  const matches = [...output.matchAll(/^Database system identifier:\s*([1-9][0-9]{0,19})\s*$/gm)];
+  if (
+    matches.length !== 1 ||
+    BigInt(matches[0]![1]!) > 18_446_744_073_709_551_615n
+  ) {
+    throw new Error("PostgreSQL control-data system identifier is malformed");
+  }
+  return matches[0]![1]!;
+}
+
+export function buildBootstrapRetiredLoginVerificationSql(): string {
+  return [
+    "SELECT json_build_object(",
+    "'login', rolcanlogin",
+    ")::text FROM pg_catalog.pg_roles WHERE rolname='postgres';",
+  ].join("\n");
+}
+
+export function verifyBootstrapRetiredLogin(output: string): void {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(output.trim());
+  } catch {
+    throw new Error("Bootstrap login verification response is malformed");
+  }
+  if (
+    !isRecord(parsed) ||
+    Object.keys(parsed).length !== 1 ||
+    !Object.hasOwn(parsed, "login") ||
+    parsed.login !== false
+  ) {
+    throw new Error("Bootstrap superuser login remains enabled");
+  }
+}
+
 export function buildBootstrapRetirementVerificationSql(): string {
   return [
     "SELECT json_build_object(",
@@ -1226,6 +1301,10 @@ export interface BootstrapInitializationProbe {
   readonly bootstrapPasswordPresent: boolean;
   readonly expectedDatabasesAbsent: boolean;
   readonly expectedRolesAbsent: boolean;
+  readonly databaseNames: readonly string[];
+  readonly unexpectedRoleCount: number;
+  readonly unexpectedSchemaCount: number;
+  readonly unexpectedObjectCount: number;
 }
 
 export function buildBootstrapInitializationProbeSql(
@@ -1248,7 +1327,34 @@ export function buildBootstrapInitializationProbeSql(
     "'bootstrapLoginEnabled', (SELECT rolcanlogin FROM pg_catalog.pg_authid WHERE rolname='postgres'),",
     "'bootstrapPasswordPresent', (SELECT rolpassword IS NOT NULL FROM pg_catalog.pg_authid WHERE rolname='postgres'),",
     `'expectedDatabasesAbsent', NOT EXISTS (SELECT 1 FROM pg_catalog.pg_database WHERE datname IN (${databases})),`,
-    `'expectedRolesAbsent', NOT EXISTS (SELECT 1 FROM pg_catalog.pg_authid WHERE rolname IN (${roles}))`,
+    `'expectedRolesAbsent', NOT EXISTS (SELECT 1 FROM pg_catalog.pg_authid WHERE rolname IN (${roles})),`,
+    "'databaseNames', (SELECT COALESCE(json_agg(datname ORDER BY datname), '[]'::json) FROM pg_catalog.pg_database),",
+    "'unexpectedRoleCount', (SELECT count(*)::int FROM pg_catalog.pg_authid WHERE rolname <> 'postgres' AND rolname !~ '^pg_'),",
+    "'unexpectedSchemaCount', (SELECT count(*)::int FROM pg_catalog.pg_namespace WHERE nspname NOT IN ('public', 'information_schema') AND nspname !~ '^pg_'),",
+    "'unexpectedObjectCount', (",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_type t JOIN pg_catalog.pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname='public' AND t.typtype <> 'p') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_extension WHERE extname <> 'plpgsql') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_operator o JOIN pg_catalog.pg_namespace n ON n.oid=o.oprnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_conversion c JOIN pg_catalog.pg_namespace n ON n.oid=c.connamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_opclass c JOIN pg_catalog.pg_namespace n ON n.oid=c.opcnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_opfamily f JOIN pg_catalog.pg_namespace n ON n.oid=f.opfnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_collation c JOIN pg_catalog.pg_namespace n ON n.oid=c.collnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_statistic_ext s JOIN pg_catalog.pg_namespace n ON n.oid=s.stxnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_ts_config c JOIN pg_catalog.pg_namespace n ON n.oid=c.cfgnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_ts_dict d JOIN pg_catalog.pg_namespace n ON n.oid=d.dictnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_ts_parser p JOIN pg_catalog.pg_namespace n ON n.oid=p.prsnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_ts_template t JOIN pg_catalog.pg_namespace n ON n.oid=t.tmplnamespace WHERE n.nspname='public') +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_event_trigger) +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_foreign_data_wrapper) +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_foreign_server) +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_user_mapping) +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_publication) +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_subscription) +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_largeobject_metadata) +",
+    "  (SELECT count(*)::int FROM pg_catalog.pg_default_acl)",
+    ")",
     ")::text;",
   ].join("\n");
 }
@@ -1264,7 +1370,7 @@ export function parseBootstrapInitializationProbe(
   }
   if (
     !isRecord(parsed) ||
-    Object.keys(parsed).length !== 7 ||
+    Object.keys(parsed).length !== 11 ||
     !Object.hasOwn(parsed, "clusterIdentity") ||
     !Object.hasOwn(parsed, "currentDatabase") ||
     !Object.hasOwn(parsed, "currentUser") ||
@@ -1272,14 +1378,27 @@ export function parseBootstrapInitializationProbe(
     !Object.hasOwn(parsed, "bootstrapPasswordPresent") ||
     !Object.hasOwn(parsed, "expectedDatabasesAbsent") ||
     !Object.hasOwn(parsed, "expectedRolesAbsent") ||
+    !Object.hasOwn(parsed, "databaseNames") ||
+    !Object.hasOwn(parsed, "unexpectedRoleCount") ||
+    !Object.hasOwn(parsed, "unexpectedSchemaCount") ||
+    !Object.hasOwn(parsed, "unexpectedObjectCount") ||
     typeof parsed.clusterIdentity !== "string" ||
-    !/^[0-9]+$/.test(parsed.clusterIdentity) ||
+    !/^[1-9][0-9]{0,19}$/.test(parsed.clusterIdentity) ||
+    BigInt(parsed.clusterIdentity) > 18_446_744_073_709_551_615n ||
     typeof parsed.currentDatabase !== "string" ||
     typeof parsed.currentUser !== "string" ||
     typeof parsed.bootstrapLoginEnabled !== "boolean" ||
     typeof parsed.bootstrapPasswordPresent !== "boolean" ||
     typeof parsed.expectedDatabasesAbsent !== "boolean" ||
-    typeof parsed.expectedRolesAbsent !== "boolean"
+    typeof parsed.expectedRolesAbsent !== "boolean" ||
+    !Array.isArray(parsed.databaseNames) ||
+    !parsed.databaseNames.every((name) => typeof name === "string") ||
+    !Number.isSafeInteger(parsed.unexpectedRoleCount) ||
+    (parsed.unexpectedRoleCount as number) < 0 ||
+    !Number.isSafeInteger(parsed.unexpectedSchemaCount) ||
+    (parsed.unexpectedSchemaCount as number) < 0 ||
+    !Number.isSafeInteger(parsed.unexpectedObjectCount) ||
+    (parsed.unexpectedObjectCount as number) < 0
   ) {
     throw new Error("Bootstrap initialization probe response is malformed");
   }
@@ -1291,6 +1410,10 @@ export function parseBootstrapInitializationProbe(
     bootstrapPasswordPresent: parsed.bootstrapPasswordPresent,
     expectedDatabasesAbsent: parsed.expectedDatabasesAbsent,
     expectedRolesAbsent: parsed.expectedRolesAbsent,
+    databaseNames: parsed.databaseNames as string[],
+    unexpectedRoleCount: parsed.unexpectedRoleCount as number,
+    unexpectedSchemaCount: parsed.unexpectedSchemaCount as number,
+    unexpectedObjectCount: parsed.unexpectedObjectCount as number,
   };
 }
 
@@ -1303,7 +1426,12 @@ export function verifyBootstrapInitializationProbe(
     !probe.bootstrapLoginEnabled ||
     !probe.bootstrapPasswordPresent ||
     !probe.expectedDatabasesAbsent ||
-    !probe.expectedRolesAbsent
+    !probe.expectedRolesAbsent ||
+    JSON.stringify(probe.databaseNames) !==
+      JSON.stringify(["postgres", "template0", "template1"]) ||
+    probe.unexpectedRoleCount !== 0 ||
+    probe.unexpectedSchemaCount !== 0 ||
+    probe.unexpectedObjectCount !== 0
   ) {
     throw new Error("Bootstrap initialization probe found existing application state");
   }
@@ -1463,6 +1591,17 @@ export class DockerCommandAdapter implements DockerBootstrapAdapter {
       dockerFormatJson,
       safeIdentity,
     ]));
+  }
+
+  async inspectBuiltinNoneNetwork(): Promise<DockerNetworkInspection> {
+    const output = await this.execute([
+      "network",
+      "inspect",
+      "--format",
+      dockerFormatJson,
+      "none",
+    ]);
+    return parseDockerNetworkInspection(output);
   }
 
   async createVolume(target: PlannedPostgresTarget): Promise<string> {
@@ -1701,7 +1840,37 @@ export class DockerCommandAdapter implements DockerBootstrapAdapter {
         await new Promise((resolveWait) => setTimeout(resolveWait, 100));
       }
     }
-    throw new Error("PostgreSQL bootstrap container readiness timed out");
+    throw new Error("PostgreSQL container readiness timed out");
+  }
+
+  async waitForBootstrapReady(identity: DockerContainerId): Promise<void> {
+    const safeIdentity = parseDockerContainerId(identity);
+    const deadline = Date.now() + bootstrapReadyTimeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const processName = await this.execContainer(safeIdentity, [
+          "cat",
+          "/proc/1/comm",
+        ]);
+        if (processName.trim() === "postgres") {
+          await this.execContainer(safeIdentity, [
+            "pg_isready",
+            "-h",
+            "127.0.0.1",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+          ]);
+          return;
+        }
+      } catch {
+        await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+        continue;
+      }
+      await new Promise((resolveWait) => setTimeout(resolveWait, 250));
+    }
+    throw new Error("Final PostgreSQL bootstrap server readiness timed out");
   }
 
   async inspectContainer(
@@ -2278,8 +2447,9 @@ export function verifyPostgresPasswordFileEntrypoint(script: string): void {
   }
 }
 
-function isUnattachedDockerNoneNetwork(
+export function verifyBootstrapNoneNetworkAttachment(
   networks: DockerContainerInspection["NetworkSettings"]["Networks"],
+  expectedRunning: boolean,
 ): boolean {
   if (!isRecord(networks) || Object.keys(networks).length !== 1) {
     return false;
@@ -2307,11 +2477,69 @@ function isUnattachedDockerNoneNetwork(
     DNSNames: null,
   };
   const expectedKeys = Object.keys(expectedNoneNetwork);
-  return Object.keys(noneNetwork).length === expectedKeys.length &&
-    expectedKeys.every((key) =>
-      Object.prototype.hasOwnProperty.call(noneNetwork, key) &&
-      noneNetwork[key] === expectedNoneNetwork[key]
-    );
+  if (
+    Object.keys(noneNetwork).length !== expectedKeys.length ||
+    !expectedKeys.every((key) =>
+      Object.prototype.hasOwnProperty.call(noneNetwork, key)
+    ) ||
+    !expectedKeys.every((key) => {
+      if (key === "NetworkID" || key === "EndpointID") {
+        return expectedRunning
+          ? typeof noneNetwork[key] === "string" &&
+            /^[a-f0-9]{64}$/.test(noneNetwork[key] as string)
+          : noneNetwork[key] === "";
+      }
+      return noneNetwork[key] === expectedNoneNetwork[key];
+    })
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function verifyBootstrapNoneNetworkInspection(
+  container: Pick<DockerContainerInspection, "Id"> & {
+    readonly NetworkSettings: {
+      readonly Networks: DockerContainerInspection["NetworkSettings"]["Networks"];
+    };
+  },
+  network: DockerNetworkInspection,
+): void {
+  const attachment = container.NetworkSettings.Networks?.none;
+  if (
+    attachment === undefined ||
+    network.Name !== "none" ||
+    network.Driver !== "null" ||
+    network.Scope !== "local" ||
+    network.Internal !== false ||
+    !/^[a-f0-9]{64}$/.test(network.Id) ||
+    attachment.NetworkID !== network.Id
+  ) {
+    throw new Error("Bootstrap PostgreSQL none-network identity is invalid");
+  }
+  const endpoints = network.Containers;
+  if (endpoints !== null && Object.keys(endpoints).length > 0) {
+    const endpoint = endpoints[container.Id];
+    if (
+      !isRecord(endpoint) ||
+      endpoint.EndpointID !== attachment.EndpointID
+    ) {
+      throw new Error("Bootstrap PostgreSQL none-network endpoint ownership is invalid");
+    }
+  }
+}
+
+async function verifyBootstrapNoneNetworkAgainstDaemon(
+  docker: DockerBootstrapAdapter,
+  container: DockerContainerInspection,
+): Promise<void> {
+  if (docker.inspectBuiltinNoneNetwork === undefined) {
+    return;
+  }
+  verifyBootstrapNoneNetworkInspection(
+    container,
+    await docker.inspectBuiltinNoneNetwork(),
+  );
 }
 
 export function verifyBootstrapContainerInspection(
@@ -2332,6 +2560,7 @@ function verifyBootstrapContainerConfiguration(
   container: DockerContainerInspection,
   image: DockerImageInspection,
   profile: "current" | "legacy-password-permission-repair-no-groups" = "current",
+  networkWasStarted = container.State.Running,
 ): void {
   const containerId = parseDockerContainerId(container.Id);
   const actualGroupAdd = container.HostConfig.GroupAdd;
@@ -2390,7 +2619,15 @@ function verifyBootstrapContainerConfiguration(
     container.HostConfig.ShmSize !== 67_108_864 ||
     container.HostConfig.PortBindings === null ||
     Object.keys(container.HostConfig.PortBindings).length !== 0 ||
-    !isUnattachedDockerNoneNetwork(container.NetworkSettings.Networks) ||
+    container.HostConfig.NetworkMode !== "none" ||
+    !verifyBootstrapNoneNetworkAttachment(
+      container.NetworkSettings.Networks,
+      networkWasStarted,
+    ) ||
+    container.NetworkSettings.Ports !== null &&
+      Object.values(container.NetworkSettings.Ports).some((ports) =>
+        ports !== null && ports.length > 0
+      ) ||
     container.HostConfig.Mounts === null ||
     container.HostConfig.Mounts.length !== 2 ||
     container.Mounts.length !== 2
@@ -2494,6 +2731,8 @@ function verifyStartedBootstrapContainerInspection(
   const finishedAt = Date.parse(finishedAtValue);
   if (
     container.State.Status !== "running" ||
+    container.State.ExitCode !== 0 ||
+    container.State.OOMKilled !== false ||
     !Number.isFinite(startedAt) ||
     startedAt === Date.parse(dockerZeroTimestamp) ||
     !Number.isFinite(finishedAt) ||
@@ -2502,6 +2741,39 @@ function verifyStartedBootstrapContainerInspection(
   ) {
     throw new Error("Started bootstrap container failed lifecycle attestation");
   }
+}
+
+function verifyStoppedBootstrapContainerInspection(
+  spec: BootstrapContainerSpec,
+  container: DockerContainerInspection,
+  expectedId: DockerContainerId,
+  image: DockerImageInspection,
+  expectedStartedAt: string,
+): void {
+  const startedAt = Date.parse(container.State.StartedAt ?? "");
+  const finishedAt = Date.parse(container.State.FinishedAt ?? "");
+  if (
+    container.Id !== expectedId ||
+    container.State.Running !== false ||
+    container.State.Status !== "exited" ||
+    container.State.ExitCode !== 0 ||
+    container.State.OOMKilled !== false ||
+    container.RestartCount !== 0 ||
+    container.State.StartedAt !== expectedStartedAt ||
+    !Number.isFinite(startedAt) ||
+    startedAt === Date.parse(dockerZeroTimestamp) ||
+    !Number.isFinite(finishedAt) ||
+    finishedAt <= startedAt
+  ) {
+    throw new Error("Stopped bootstrap helper lifecycle is invalid");
+  }
+  verifyBootstrapContainerConfiguration(
+    spec,
+    container,
+    image,
+    "current",
+    true,
+  );
 }
 
 export function verifyNodeRunnerImage(image: DockerImageInspection): void {
@@ -2700,8 +2972,11 @@ const bootstrapStages = new Set<BootstrapStage>([
   "database-verified",
   "bootstrap-retirement-intent",
   "bootstrap-retired",
+  "bootstrap-stop-intent",
   "bootstrap-stopped",
+  "bootstrap-remove-intent",
   "bootstrap-removed",
+  "secret-source-delete-intent",
   "secret-source-deleted",
   "final-start-intent",
   "final-running",
@@ -3121,6 +3396,7 @@ export function parseBootstrapStateManifest(
       "compatibilityVerifiedAt",
       "bootstrapCreatedAt",
       "bootstrapStartedAt",
+      "bootstrapRecoveryVerifiedAt",
       "databaseInitializedAt",
       "databaseVerifiedAt",
       "bootstrapRetiredAt",
@@ -3203,6 +3479,7 @@ export function parseBootstrapStateManifest(
       "bootstrapSecretMetadataVerifiedAt",
       "bootstrapRehearsalCreateIntentAt",
       "bootstrapStartedAt",
+      "bootstrapRecoveryVerifiedAt",
       "databaseInitializedAt",
       "databaseVerifiedAt",
       "bootstrapRetiredAt",
@@ -3220,6 +3497,16 @@ export function parseBootstrapStateManifest(
         throw new Error("Bootstrap ownership manifest is malformed");
       }
     }
+    if (
+      targetValue.bootstrapRecoveryVerifiedAt !== undefined &&
+      (
+        targetValue.purpose !== "integration" ||
+        targetValue.bootstrapStartedAt === undefined ||
+        targetValue.clusterIdentity === undefined
+      )
+    ) {
+      throw new Error("Bootstrap running-helper recovery evidence is incomplete");
+    }
     if (targetValue.applicationCredentialReference !== undefined) {
       assertValidSecretStateReference(
         targetValue.applicationCredentialReference as SecretStateReference,
@@ -3236,6 +3523,117 @@ export function parseBootstrapStateManifest(
       pendingTarget?.bootstrapRetiredAt === undefined
     ) {
       throw new Error("Partial bootstrap-retired checkpoint is missing its retirement timestamp");
+    }
+  }
+  const continuationStages: readonly BootstrapStage[] = [
+    "bootstrap-retired",
+    "bootstrap-stop-intent",
+    "bootstrap-stopped",
+    "bootstrap-remove-intent",
+    "bootstrap-removed",
+    "secret-source-delete-intent",
+    "secret-source-deleted",
+    "final-start-intent",
+    "final-running",
+    "final-attested",
+  ];
+  if (
+    value.status === "partial" &&
+    value.currentStage !== undefined &&
+    continuationStages.includes(value.currentStage as BootstrapStage) &&
+    pendingResource?.purpose === "integration" &&
+    parsedTargets[0]!.bootstrapRecoveryVerifiedAt !== undefined
+  ) {
+    const stage = value.currentStage as BootstrapStage;
+    const integration = parsedTargets[0]!;
+    const rehearsal = parsedTargets[1]!;
+    const bootstrapStages: readonly BootstrapStage[] = [
+      "bootstrap-retired",
+      "bootstrap-stop-intent",
+      "bootstrap-stopped",
+      "bootstrap-remove-intent",
+      "bootstrap-removed",
+    ];
+    const secretStages: readonly BootstrapStage[] = [
+      "secret-source-delete-intent",
+      "secret-source-deleted",
+    ];
+    const expectedPending = bootstrapStages.includes(stage)
+      ? {
+        kind: "bootstrap-container",
+        name: integration.bootstrapContainerName,
+      }
+      : secretStages.includes(stage)
+        ? { kind: "secret-source", name: "bootstrap-secret-source" }
+        : { kind: "final-container", name: integration.containerName };
+    const lifecycleFields = [
+      integration.bootstrapStoppedAt,
+      integration.bootstrapRemovedAt,
+      integration.secretSourceDeletedAt,
+      integration.finalStartedAt,
+      integration.finalAttestedAt,
+      integration.readyAt,
+    ];
+    const requiredByStage = new Map<BootstrapStage, readonly (string | undefined)[]>([
+      ["bootstrap-retired", []],
+      ["bootstrap-stop-intent", []],
+      ["bootstrap-stopped", [integration.bootstrapStoppedAt]],
+      ["bootstrap-remove-intent", [integration.bootstrapStoppedAt]],
+      ["bootstrap-removed", [integration.bootstrapStoppedAt, integration.bootstrapRemovedAt]],
+      ["secret-source-delete-intent", [integration.bootstrapStoppedAt, integration.bootstrapRemovedAt]],
+      ["secret-source-deleted", [integration.bootstrapStoppedAt, integration.bootstrapRemovedAt, integration.secretSourceDeletedAt]],
+      ["final-start-intent", [integration.bootstrapStoppedAt, integration.bootstrapRemovedAt, integration.secretSourceDeletedAt]],
+      ["final-running", [integration.bootstrapStoppedAt, integration.bootstrapRemovedAt, integration.secretSourceDeletedAt, integration.finalStartedAt]],
+      ["final-attested", [integration.bootstrapStoppedAt, integration.bootstrapRemovedAt, integration.secretSourceDeletedAt, integration.finalStartedAt, integration.finalAttestedAt, integration.readyAt]],
+    ]);
+    const maxFieldsByStage = new Map<BootstrapStage, number>([
+      ["bootstrap-retired", 0],
+      ["bootstrap-stop-intent", 0],
+      ["bootstrap-stopped", 1],
+      ["bootstrap-remove-intent", 1],
+      ["bootstrap-removed", 2],
+      ["secret-source-delete-intent", 2],
+      ["secret-source-deleted", 3],
+      ["final-start-intent", 3],
+      ["final-running", 4],
+      ["final-attested", 6],
+    ]);
+    const required = requiredByStage.get(stage) ?? [];
+    const maxFields = maxFieldsByStage.get(stage) ?? -1;
+    const intentStage = stage === "bootstrap-stop-intent" ||
+      stage === "bootstrap-remove-intent" ||
+      stage === "secret-source-delete-intent" ||
+      stage === "final-start-intent";
+    if (
+      value.failureStage !== stage ||
+      value.uncertain === true !== intentStage ||
+      pendingResource?.purpose !== "integration" ||
+      pendingResource.kind !== expectedPending.kind ||
+      pendingResource.name !== expectedPending.name ||
+      integration.bootstrapStartedAt === undefined ||
+      integration.bootstrapRecoveryVerifiedAt === undefined ||
+      integration.databaseInitializedAt === undefined ||
+      integration.databaseVerifiedAt === undefined ||
+      integration.bootstrapRetiredAt === undefined ||
+      integration.clusterIdentity === undefined ||
+      required.some((item) => item === undefined) ||
+      lifecycleFields.slice(maxFields).some((item) => item !== undefined) ||
+      [
+        rehearsal.bootstrapContainerId,
+        rehearsal.bootstrapStartedAt,
+        rehearsal.databaseInitializedAt,
+        rehearsal.databaseVerifiedAt,
+        rehearsal.bootstrapRetiredAt,
+        rehearsal.bootstrapStoppedAt,
+        rehearsal.bootstrapRemovedAt,
+        rehearsal.secretSourceDeletedAt,
+        rehearsal.finalStartedAt,
+        rehearsal.finalAttestedAt,
+        rehearsal.readyAt,
+        rehearsal.clusterIdentity,
+      ].some((item) => item !== undefined)
+    ) {
+      throw new Error("Running-helper continuation checkpoint evidence is inconsistent");
     }
   }
   const integrationRepairTarget = parsedTargets[0]!;
@@ -3419,8 +3817,16 @@ export function parseBootstrapStateManifest(
     parsedTargets.some((target) =>
       target.readyAt === undefined ||
       target.bootstrapContainerId === undefined ||
+      target.bootstrapStartedAt === undefined ||
+      target.databaseInitializedAt === undefined ||
+      target.databaseVerifiedAt === undefined ||
       target.clusterIdentity === undefined ||
-      target.bootstrapRetiredAt === undefined
+      target.bootstrapRetiredAt === undefined ||
+      target.bootstrapStoppedAt === undefined ||
+      target.bootstrapRemovedAt === undefined ||
+      target.secretSourceDeletedAt === undefined ||
+      target.finalStartedAt === undefined ||
+      target.finalAttestedAt === undefined
     )
   ) {
     throw new Error("Bootstrap ownership manifest is incomplete");
@@ -4681,11 +5087,27 @@ interface BootstrapCreatedRecoveryContext {
   readonly resourceManifest: NonSecretProvisionerManifest;
   readonly bootstrapState: BootstrapStateManifest;
   readonly secretState: SecretStateManifest;
+  readonly runningHelper?: {
+    readonly clusterIdentity: string;
+    readonly startedAt: string;
+  };
+  readonly reportCommand?: "recover-running-bootstrap" |
+    "continue-running-bootstrap-recovery";
 }
 
 interface PersistedBootstrapCreatedRecoveryContext
   extends BootstrapCreatedRecoveryContext {
   readonly secretParent: string;
+}
+
+interface RunningBootstrapContinuationContext {
+  readonly stateDirectory: string;
+  readonly daemonId: string;
+  readonly resourceManifest: NonSecretProvisionerManifest;
+  readonly bootstrapState: BootstrapStateManifest;
+  readonly secretState: SecretStateManifest;
+  readonly secretParent: string;
+  readonly stage: BootstrapStage;
 }
 
 interface BootstrapCreatedRecoveryValidationOptions {
@@ -4713,9 +5135,15 @@ type BootstrapRecoveryPreflightStage =
   | "pinned-postgres-image-verification"
   | "strict-bootstrap-container-configuration-verification"
   | "never-started-lifecycle-verification"
+  | "running-helper-lifecycle-verification"
+  | "running-helper-readiness-verification"
   | "failed-bootstrap-lifecycle-verification"
   | "supported-bootstrap-failure-signature-verification"
-  | "bootstrap-repair-container-discovery";
+  | "bootstrap-repair-container-discovery"
+  | "retired-bootstrap-continuation-validation"
+  | "retired-bootstrap-resource-attestation"
+  | "retired-bootstrap-database-verification"
+  | "retired-bootstrap-lifecycle-verification";
 
 const bootstrapRecoveryPreflightExplanations: Record<
   BootstrapRecoveryPreflightStage,
@@ -4751,12 +5179,24 @@ const bootstrapRecoveryPreflightExplanations: Record<
     "Integration bootstrap container configuration failed verification.",
   "never-started-lifecycle-verification":
     "Integration bootstrap container lifecycle is not safely unstarted.",
+  "running-helper-lifecycle-verification":
+    "Integration bootstrap helper does not match the recorded running lifecycle.",
+  "running-helper-readiness-verification":
+    "Running integration bootstrap helper readiness or database state is not safe to continue.",
   "failed-bootstrap-lifecycle-verification":
     "Integration bootstrap helper did not match the supported failed-start state.",
   "supported-bootstrap-failure-signature-verification":
     "Integration bootstrap helper failure is unsupported or cannot be safely resumed.",
   "bootstrap-repair-container-discovery":
     "Bootstrap repair found missing, duplicate, or conflicting helper containers.",
+  "retired-bootstrap-continuation-validation":
+    "Retired bootstrap continuation evidence is incomplete or inconsistent.",
+  "retired-bootstrap-resource-attestation":
+    "Retired bootstrap resources do not match their recorded identities and attachments.",
+  "retired-bootstrap-database-verification":
+    "Database verification or bootstrap retirement evidence does not match the recorded cluster.",
+  "retired-bootstrap-lifecycle-verification":
+    "Retired bootstrap helper lifecycle cannot be safely continued.",
 };
 
 class BootstrapRecoveryPreflightError extends Error {
@@ -5052,6 +5492,7 @@ async function validateBootstrapCreatedRecoveryState(
                     !rehearsalBootstrapIntentCheckpoint) ||
               [
                 bootstrapTarget.bootstrapStartedAt,
+                bootstrapTarget.bootstrapRecoveryVerifiedAt,
                 bootstrapTarget.databaseInitializedAt,
                 bootstrapTarget.databaseVerifiedAt,
                 bootstrapTarget.bootstrapRetiredAt,
@@ -5072,6 +5513,7 @@ async function validateBootstrapCreatedRecoveryState(
 
         const laterLifecycle = [
           bootstrapTarget.bootstrapStartedAt,
+          bootstrapTarget.bootstrapRecoveryVerifiedAt,
           bootstrapTarget.databaseInitializedAt,
           bootstrapTarget.databaseVerifiedAt,
           bootstrapTarget.bootstrapRetiredAt,
@@ -5182,6 +5624,7 @@ async function prepareBootstrapCreatedRecovery(
   docker: DockerBootstrapAdapter,
   options: BootstrapProvisioningOptions,
   dependencies: BootstrapWorkflowDependencies,
+  allowRunningHelper = false,
 ): Promise<BootstrapCreatedRecoveryContext> {
   const context = await validateBootstrapCreatedRecoveryState(
     options,
@@ -5219,6 +5662,9 @@ async function prepareBootstrapCreatedRecovery(
   );
 
   const bootstrapTargetIndex = context.resumeTargetIndex;
+  if (allowRunningHelper && bootstrapTargetIndex !== 0) {
+    throw new BootstrapRecoveryPreflightError("persisted-state-validation");
+  }
   const bootstrapState = context.bootstrapState.targets[bootstrapTargetIndex]!;
   const bootstrapResource = context.resourceManifest.targets[bootstrapTargetIndex]!;
   const { bootstrapTarget, bootstrapSpec } =
@@ -5274,6 +5720,9 @@ async function prepareBootstrapCreatedRecovery(
     "pinned-postgres-image-verification",
     () => verifyPostgresImage(postgresImage),
   );
+  if (!allowRunningHelper && bootstrapContainer.State.Running) {
+    throw new BootstrapRecoveryPreflightError("never-started-lifecycle-verification");
+  }
   await withBootstrapRecoveryPreflightStage(
     "strict-bootstrap-container-configuration-verification",
     () => verifyBootstrapContainerConfiguration(
@@ -5283,9 +5732,18 @@ async function prepareBootstrapCreatedRecovery(
     ),
   );
   await withBootstrapRecoveryPreflightStage(
-    "never-started-lifecycle-verification",
+    allowRunningHelper
+      ? "running-helper-lifecycle-verification"
+      : "never-started-lifecycle-verification",
     () => {
-      if (
+      if (allowRunningHelper) {
+        verifyStartedBootstrapContainerInspection(
+          bootstrapSpec,
+          bootstrapContainer,
+          bootstrapContainerId,
+          postgresImage,
+        );
+      } else if (
         bootstrapContainer.State.Running !== false ||
         bootstrapContainer.State.Status !== "created" ||
         bootstrapContainer.State.StartedAt !== dockerZeroTimestamp ||
@@ -5296,6 +5754,47 @@ async function prepareBootstrapCreatedRecovery(
       }
     },
   );
+  let runningHelper: BootstrapCreatedRecoveryContext["runningHelper"];
+  if (allowRunningHelper) {
+    await withBootstrapRecoveryPreflightStage(
+      "running-helper-readiness-verification",
+      async () => {
+        await docker.waitForBootstrapReady(bootstrapContainerId);
+        const confirmed = await docker.inspectBootstrapContainer(bootstrapContainerId);
+        verifyStartedBootstrapContainerInspection(
+          bootstrapSpec,
+          confirmed,
+          bootstrapContainerId,
+          postgresImage,
+        );
+        if (confirmed.State.StartedAt !== bootstrapContainer.State.StartedAt) {
+          throw new Error("Running bootstrap helper start identity changed");
+        }
+        await verifyBootstrapNoneNetworkAgainstDaemon(docker, confirmed);
+        const otherTarget = context.bootstrapState.targets[1]!;
+        const probeOutput = await docker.execContainer(bootstrapContainerId, [
+          "psql",
+          "-X",
+          "-q",
+          "-At",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-U",
+          "postgres",
+          "-d",
+          "postgres",
+          "-c",
+          buildBootstrapInitializationProbeSql(bootstrapState, otherTarget),
+        ]);
+        const probe = parseBootstrapInitializationProbe(probeOutput);
+        verifyBootstrapInitializationProbe(probe);
+        runningHelper = {
+          clusterIdentity: probe.clusterIdentity,
+          startedAt: new Date(Date.parse(confirmed.State.StartedAt!)).toISOString(),
+        };
+      },
+    );
+  }
 
   for (const [index, resourceTarget] of context.resourceManifest.targets.entries()) {
     const stage = index === 0
@@ -5335,6 +5834,403 @@ async function prepareBootstrapCreatedRecovery(
       },
     );
   }
+  return {
+    ...context,
+    ...(runningHelper === undefined ? {} : { runningHelper }),
+  };
+}
+
+async function prepareRunningBootstrapContinuation(
+  docker: DockerBootstrapAdapter,
+  options: BootstrapProvisioningOptions,
+  dependencies: BootstrapWorkflowDependencies,
+): Promise<RunningBootstrapContinuationContext> {
+  const context = await withBootstrapRecoveryPreflightStage(
+    "retired-bootstrap-continuation-validation",
+    () => {
+      const stateDirectory = assertPrivateStateDirectory(options.stateDirectory);
+      const resourceManifestPath = resolve(stateDirectory, provisionerManifestName);
+      const resourceManifest = parseProvisionerManifestText(
+        readProtectedFile(
+          resourceManifestPath,
+          0o600,
+          "Provisioner ownership manifest",
+        ),
+      );
+      const bootstrapState = parseBootstrapStateManifest(
+        parsePrivateJson(
+          readProtectedFile(
+            join(stateDirectory, "bootstrap-state.json"),
+            0o600,
+            "Bootstrap state manifest",
+          ),
+          "Bootstrap state manifest",
+        ),
+      );
+      const secretState = parseSecretStateManifest(
+        parsePrivateJson(
+          readProtectedFile(
+            join(stateDirectory, "secret-state.json"),
+            0o600,
+            "Protected secret state manifest",
+          ),
+          "Protected secret state manifest",
+        ),
+      );
+      const stage = bootstrapState.currentStage;
+      if (
+        resourceManifest.status !== "complete" ||
+        resourceManifest.uncertain === true ||
+        bootstrapState.status !== "partial" ||
+        stage === undefined ||
+        ![
+          "bootstrap-retired",
+          "bootstrap-stop-intent",
+          "bootstrap-stopped",
+          "bootstrap-remove-intent",
+          "bootstrap-removed",
+          "secret-source-delete-intent",
+          "secret-source-deleted",
+          "final-start-intent",
+          "final-running",
+          "final-attested",
+        ].includes(stage) ||
+        bootstrapState.failureStage !== stage ||
+        bootstrapState.daemonId !== resourceManifest.daemonId ||
+        bootstrapState.resourceManifestPath !== resourceManifestPath ||
+        secretState.resourceManifestPath !== resourceManifestPath ||
+        secretState.status !== "partial"
+      ) {
+        throw new Error("Persisted running-helper continuation state is unsupported");
+      }
+
+      for (const [index, resourceTarget] of resourceManifest.targets.entries()) {
+        const targetState = bootstrapState.targets[index]!;
+        const secretTarget = secretState.targets[index]!;
+        const purpose = index === 0 ? "integration" : "rehearsal";
+        const planned = createPlannedTarget(
+          purpose,
+          parseProvisionerRunId(resourceTarget.runId),
+        );
+        if (
+          resourceTarget.purpose !== purpose ||
+          targetState.purpose !== purpose ||
+          secretTarget.purpose !== purpose ||
+          targetState.runId !== resourceTarget.runId ||
+          secretTarget.runId !== resourceTarget.runId ||
+          targetState.containerName !== resourceTarget.containerName ||
+          targetState.containerId !== resourceTarget.containerId ||
+          targetState.volumeName !== resourceTarget.volumeName ||
+          targetState.networkName !== resourceTarget.networkName ||
+          targetState.networkAlias !== resourceTarget.networkAlias ||
+          targetState.databaseName !== secretTarget.databaseName ||
+          targetState.roleName !== secretTarget.roleName ||
+          targetState.secretDirectory !== secretTarget.secretDirectory ||
+          targetState.applicationCredentialReference?.provider !== "private-file" ||
+          targetState.applicationCredentialReference.referenceId !==
+            `connection-${resourceTarget.runId}` ||
+          secretTarget.bootstrapPasswordReference.referenceId !==
+            `bootstrap-${resourceTarget.runId}` ||
+          secretTarget.applicationPasswordReference.referenceId !==
+            `application-${resourceTarget.runId}` ||
+          secretTarget.bootstrapSqlReference.referenceId !==
+            `sql-${resourceTarget.runId}` ||
+          secretTarget.applicationCredentialReference.referenceId !==
+            `connection-${resourceTarget.runId}` ||
+          !hasExactRecordValues(resourceTarget.labels, planned.containerLabels) ||
+          !hasExactRecordValues(resourceTarget.volumeLabels, planned.volumeLabels) ||
+          !hasExactRecordValues(resourceTarget.networkLabels, planned.networkLabels) ||
+          resourceTarget.containerId === undefined ||
+          resourceTarget.networkId === undefined ||
+          resourceTarget.networkCreatedAt === undefined ||
+          resourceTarget.volumeCreatedAt === undefined ||
+          resourceTarget.containerCreatedAt === undefined
+        ) {
+          throw new Error("Persisted running-helper resource ownership is inconsistent");
+        }
+      }
+      const integration = bootstrapState.targets[0]!;
+      if (
+        integration.bootstrapContainerId === undefined ||
+        integration.bootstrapSecretDirectory !==
+          join(integration.secretDirectory!, "bootstrap") ||
+        integration.bootstrapStartedAt === undefined ||
+        integration.bootstrapRecoveryVerifiedAt === undefined ||
+        integration.databaseInitializedAt === undefined ||
+        integration.databaseVerifiedAt === undefined ||
+        integration.bootstrapRetiredAt === undefined ||
+        integration.clusterIdentity === undefined ||
+        !/^[1-9][0-9]{0,19}$/.test(integration.clusterIdentity) ||
+        BigInt(integration.clusterIdentity) > 18_446_744_073_709_551_615n ||
+        bootstrapState.targets[1]!.bootstrapContainerId !== undefined ||
+        bootstrapState.targets[1]!.databaseInitializedAt !== undefined ||
+        bootstrapState.targets[1]!.bootstrapRetiredAt !== undefined
+      ) {
+        throw new Error("Running-helper database and retirement evidence is incomplete");
+      }
+      const configuredSecretParent =
+        options.secretDirectoryFactory?.parent ??
+        options.secretParent ??
+        dirname(secretState.targets[0]!.secretDirectory);
+      const secretParent = assertConfiguredSecretParent(configuredSecretParent);
+      if (
+        secretState.targets[0]!.secretDirectory ===
+          secretState.targets[1]!.secretDirectory ||
+        secretState.targets.some((target) =>
+          dirname(target.secretDirectory) !== secretParent
+        )
+      ) {
+        throw new Error("Protected secret state uses a different secret parent");
+      }
+      return {
+        stateDirectory,
+        daemonId: resourceManifest.daemonId,
+        resourceManifest,
+        bootstrapState,
+        secretState,
+        secretParent,
+        stage,
+      };
+    },
+  );
+
+  await withBootstrapRecoveryPreflightStage(
+    "docker-daemon-identity-validation",
+    async () => {
+      const daemon = await inspectDockerDaemon(docker, options.environment);
+      if (!daemon.suitable || daemon.daemonId !== context.daemonId) {
+        throw new Error("Docker daemon does not match persisted identity");
+      }
+    },
+  );
+  await withBootstrapRecoveryPreflightStage(
+    "exclusive-control-authorization",
+    () => authorizeExclusiveDaemonControl(context.daemonId),
+  );
+  await withBootstrapRecoveryPreflightStage(
+    "pinned-image-verification",
+    async () => {
+      const nodeImage = await verifyImage(
+        docker,
+        nodeImageReference,
+        verifyNodeRunnerImage,
+      );
+      const postgresImage = await docker.inspectImage(postgresImageReference);
+      if (nodeImage.status !== "verified" || postgresImage === null) {
+        throw new Error("Pinned runtime images are unavailable");
+      }
+      verifyPostgresImage(postgresImage);
+    },
+  );
+  await withBootstrapRecoveryPreflightStage(
+    "secret-mount-validation",
+    async () => {
+      const stateMount = await (options.mountInspector ?? new FindmntMountInspector())
+        .inspectMount(context.stateDirectory);
+      if (
+        stateMount.filesystemType === "tmpfs" &&
+        (context.stateDirectory === stateMount.target ||
+          context.stateDirectory.startsWith(
+            `${stateMount.target.replace(/\/$/, "")}/`,
+          ))
+      ) {
+        throw new Error("State directory is ephemeral");
+      }
+      assertVerifiedSecretMount(
+        await (options.mountInspector ?? new FindmntMountInspector())
+          .inspectMount(context.secretParent),
+        context.secretParent,
+      );
+    },
+  );
+  await withBootstrapRecoveryPreflightStage(
+    "secret-metadata-validation",
+    () => context.stage === "secret-source-delete-intent" &&
+        lstatOrNull(context.bootstrapState.targets[0]!.bootstrapSecretDirectory!) === null
+      ? verifyContinuationBootstrapSecretRemoval(
+        context.bootstrapState,
+        context.secretState,
+        context.secretParent,
+        dependencies.enumerateHostIdentityGroups,
+      )
+      : verifyBootstrapRecoverySecretMetadata(
+        context.bootstrapState,
+        context.secretState,
+        context.secretParent,
+        "recovery",
+        dependencies.enumerateHostIdentityGroups,
+      ),
+  );
+
+  await withBootstrapRecoveryPreflightStage(
+    "retired-bootstrap-resource-attestation",
+    async () => {
+      const resource = context.resourceManifest.targets[0]!;
+      const state = context.bootstrapState.targets[0]!;
+      const target = plannedTargetFromManifest(resource);
+      const helperId = parseDockerContainerId(state.bootstrapContainerId!);
+      const helperIds = await docker.listBootstrapContainerIdsByExactName(
+        state.bootstrapContainerName,
+      );
+      const bootstrapRemoved = [
+        "bootstrap-removed",
+        "secret-source-delete-intent",
+        "secret-source-deleted",
+        "final-start-intent",
+        "final-running",
+        "final-attested",
+      ].includes(context.stage);
+      const helperMayBeMissing = context.stage === "bootstrap-remove-intent" ||
+        bootstrapRemoved;
+      if (
+        helperIds.length > 1 ||
+        helperIds.length === 0 && !helperMayBeMissing ||
+        helperIds.length === 1 && helperIds[0] !== helperId ||
+        helperIds.length === 1 && bootstrapRemoved
+      ) {
+        throw new Error("Recorded retired bootstrap helper identity changed");
+      }
+
+      let helper: DockerContainerInspection | undefined;
+      let helperSpec: BootstrapContainerSpec | undefined;
+      let postgresImage: DockerImageInspection | null = null;
+      if (helperIds.length === 1) {
+        helper = await docker.inspectBootstrapContainer(helperId);
+        postgresImage = await docker.inspectImage(postgresImageReference);
+        if (postgresImage === null) {
+          throw new Error("Pinned PostgreSQL image is unavailable");
+        }
+        helperSpec = bootstrapContainerSpec(
+          target,
+          state,
+          "current",
+          dependencies.enumerateHostIdentityGroups,
+        );
+        const running = helper.State.Running === true;
+        if (
+          context.stage === "bootstrap-retired" && !running ||
+          context.stage === "bootstrap-stopped" && running ||
+          context.stage === "bootstrap-remove-intent" && running
+        ) {
+          throw new Error("Retired bootstrap helper lifecycle changed");
+        }
+        if (running) {
+          verifyStartedBootstrapContainerInspection(
+            helperSpec,
+            helper,
+            helperId,
+            postgresImage,
+          );
+          if (helper.State.StartedAt !== state.bootstrapStartedAt) {
+            throw new Error("Recorded retired helper start identity changed");
+          }
+          await docker.waitForBootstrapReady(helperId);
+          await verifyBootstrapNoneNetworkAgainstDaemon(docker, helper);
+        } else {
+          verifyStoppedBootstrapContainerInspection(
+            helperSpec,
+            helper,
+            helperId,
+            postgresImage,
+            state.bootstrapStartedAt!,
+          );
+        }
+      }
+
+      const finalResource = context.resourceManifest.targets[0]!;
+      const finalTarget = plannedTargetFromManifest(finalResource);
+      const finalInspection = await docker.inspectContainer(finalResource.containerId!);
+      if (finalInspection.State.Running) {
+        if (helper !== undefined) {
+          throw new Error("Final target started before bootstrap helper removal");
+        }
+        const attestation = await verifyFinalStartedTarget(
+          docker,
+          finalTarget,
+          parseDockerContainerId(finalResource.containerId!),
+        );
+        verifyRecoveredRunningTargetAgainstManifest(attestation, finalResource);
+      } else {
+        const attestation = await attestRecordedCreatedTarget(
+          docker,
+          finalResource,
+          finalTarget,
+          helper === undefined ? [] : [helperId],
+        );
+        if (
+          attestation.manifest.networkCreatedAt !== finalResource.networkCreatedAt ||
+          attestation.manifest.containerCreatedAt !== finalResource.containerCreatedAt
+        ) {
+          throw new Error("Recorded final target identity changed");
+        }
+      }
+      const rehearsalResource = context.resourceManifest.targets[1]!;
+      const rehearsalAttestation = await attestRecordedCreatedTarget(
+        docker,
+        rehearsalResource,
+        plannedTargetFromManifest(rehearsalResource),
+      );
+      if (
+        rehearsalAttestation.manifest.networkCreatedAt !==
+          rehearsalResource.networkCreatedAt ||
+        rehearsalAttestation.manifest.containerCreatedAt !==
+          rehearsalResource.containerCreatedAt
+      ) {
+        throw new Error("Recorded rehearsal target identity changed");
+      }
+
+      if (helper?.State.Running) {
+        const clusterIdentity = parsePostgresSystemIdentifier(
+          await docker.execContainer(helperId, [
+            "pg_controldata",
+            postgresDataDirectory,
+          ]),
+        );
+        if (clusterIdentity !== state.clusterIdentity) {
+          throw new Error("Recorded PostgreSQL cluster identity changed");
+        }
+        const verificationOutput = await docker.execContainer(helperId, [
+          "psql",
+          "-X",
+          "-q",
+          "-At",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-U",
+          state.roleName,
+          "-d",
+          state.databaseName,
+          "-c",
+          buildBootstrapContinuationDatabaseVerificationSql(
+            state,
+            context.bootstrapState.targets[1]!.databaseName,
+            clusterIdentity,
+          ),
+        ]);
+        const verification = parseDatabaseInitializationVerification(
+          verificationOutput,
+        );
+        verifyDatabaseInitialization(verification, state);
+        if (verification.clusterIdentity !== state.clusterIdentity) {
+          throw new Error("Recorded PostgreSQL cluster identity changed");
+        }
+        verifyBootstrapRetiredLogin(await docker.execContainer(helperId, [
+          "psql",
+          "-X",
+          "-q",
+          "-At",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-U",
+          state.roleName,
+          "-d",
+          state.databaseName,
+          "-c",
+          buildBootstrapRetiredLoginVerificationSql(),
+        ]));
+      }
+    },
+  );
   return context;
 }
 
@@ -8241,6 +9137,405 @@ async function verifyFinalStartedTarget(
   return { proof, container, network, volume, attachedContainerIds };
 }
 
+function continuationPendingResource(
+  stage: BootstrapStage,
+  target: BootstrapTargetState,
+): PendingProvisioningResource {
+  if (
+    stage === "bootstrap-retired" ||
+    stage === "bootstrap-stop-intent" ||
+    stage === "bootstrap-stopped" ||
+    stage === "bootstrap-remove-intent" ||
+    stage === "bootstrap-removed"
+  ) {
+    return {
+      purpose: "integration",
+      kind: "bootstrap-container",
+      name: target.bootstrapContainerName,
+    };
+  }
+  if (
+    stage === "secret-source-delete-intent" ||
+    stage === "secret-source-deleted"
+  ) {
+    return {
+      purpose: "integration",
+      kind: "secret-source",
+      name: "bootstrap-secret-source",
+    };
+  }
+  return {
+    purpose: "integration",
+    kind: "final-container",
+    name: target.containerName,
+  };
+}
+
+function verifyContinuationBootstrapSecretRemoval(
+  state: BootstrapStateManifest,
+  secretState: SecretStateManifest,
+  secretParent: string,
+  enumerate: HostIdentityEnumerationProvider,
+): void {
+  const integration = state.targets[0]!;
+  const syntheticTarget = { ...integration, secretSourceDeletedAt: new Date().toISOString() };
+  const targets = [syntheticTarget, state.targets[1]] as unknown as BootstrapStateManifest["targets"];
+  verifyBootstrapRecoverySecretMetadata(
+    { ...state, targets },
+    secretState,
+    secretParent,
+    "recovery",
+    enumerate,
+  );
+}
+
+async function executeRunningBootstrapContinuation(
+  docker: DockerBootstrapAdapter,
+  options: BootstrapProvisioningOptions,
+  dependencies: BootstrapWorkflowDependencies,
+  context: RunningBootstrapContinuationContext,
+): Promise<BootstrapProvisioningReport> {
+  const stateStore = new BootstrapStateStore(
+    context.stateDirectory,
+    options.manifestWriteObserver,
+  );
+  const secretStore = new SecretStateStore(
+    context.stateDirectory,
+    options.secretStateWriteObserver,
+  );
+  let state = stateStore.openExistingForUpdate();
+  const secretState = secretStore.openExistingForUpdate();
+  if (
+    JSON.stringify(state) !== JSON.stringify(context.bootstrapState) ||
+    JSON.stringify(secretState) !== JSON.stringify(context.secretState)
+  ) {
+    throw new BootstrapRecoveryPreflightError("retired-bootstrap-continuation-validation");
+  }
+
+  const integration = () => state.targets[0]!;
+  const resource = context.resourceManifest.targets[0]!;
+  const target = plannedTargetFromManifest(resource);
+  const helperId = parseDockerContainerId(integration().bootstrapContainerId!);
+  const helperSpec = () => bootstrapContainerSpec(
+    target,
+    integration(),
+    "current",
+    dependencies.enumerateHostIdentityGroups,
+  );
+  const finalContainerId = parseDockerContainerId(resource.containerId!);
+  const otherDatabaseName = state.targets[1]!.databaseName;
+  const pinnedImage = await docker.inspectImage(postgresImageReference);
+  if (pinnedImage === null) {
+    throw new BootstrapRecoveryPreflightError("pinned-postgres-image-inspection");
+  }
+  verifyPostgresImage(pinnedImage);
+
+  const persist = (
+    stage: BootstrapStage,
+    uncertain: boolean,
+    patch: Partial<BootstrapTargetState> = {},
+  ): void => {
+    state = withBootstrapStateUpdate(state, {
+      targets: Object.keys(patch).length === 0
+        ? state.targets
+        : state.targets.map((entry) =>
+          entry.purpose === "integration" ? { ...entry, ...patch } : entry
+        ) as unknown as BootstrapStateManifest["targets"],
+      status: "partial",
+      currentStage: stage,
+      failureStage: stage,
+      uncertain: uncertain ? true : undefined,
+      pendingResource: continuationPendingResource(stage, integration()),
+    });
+    stateStore.write(state);
+  };
+
+  const inspectHelperByRecordedIdentity = async (
+    allowMissing: boolean,
+  ): Promise<DockerContainerInspection | undefined> => {
+    const ids = await docker.listBootstrapContainerIdsByExactName(
+      integration().bootstrapContainerName,
+    );
+    if (ids.length === 0 && allowMissing) return undefined;
+    if (ids.length !== 1 || ids[0] !== helperId) {
+      throw new Error("Recorded bootstrap helper identity changed");
+    }
+    const inspected = await docker.inspectBootstrapContainer(helperId);
+    if (inspected.Id !== helperId) {
+      throw new Error("Inspected bootstrap helper identity changed");
+    }
+    return inspected;
+  };
+
+  const assertFinalTargetCreated = async (
+    additionalBootstrapIds: readonly string[],
+  ): Promise<void> => {
+    const attestation = await attestRecordedCreatedTarget(
+      docker,
+      resource,
+      target,
+      additionalBootstrapIds,
+    );
+    if (
+      attestation.manifest.networkCreatedAt !== resource.networkCreatedAt ||
+      attestation.manifest.containerCreatedAt !== resource.containerCreatedAt
+    ) {
+      throw new Error("Recorded integration target identity changed");
+    }
+  };
+
+  const assertFinalTargetRunning = async (): Promise<void> => {
+    const attestation = await verifyFinalStartedTarget(
+      docker,
+      target,
+      finalContainerId,
+    );
+    verifyRecoveredRunningTargetAgainstManifest(attestation, resource);
+  };
+
+  try {
+    if (
+      state.currentStage === "bootstrap-retired" ||
+      state.currentStage === "bootstrap-stop-intent"
+    ) {
+      const helper = await inspectHelperByRecordedIdentity(false);
+      if (helper === undefined) {
+        throw new Error("Recorded bootstrap helper disappeared before stop");
+      }
+      if (helper.State.Running) {
+        verifyStartedBootstrapContainerInspection(
+          helperSpec(),
+          helper,
+          helperId,
+          pinnedImage,
+        );
+        if (helper.State.StartedAt !== integration().bootstrapStartedAt) {
+          throw new Error("Recorded bootstrap helper start identity changed");
+        }
+        await assertFinalTargetCreated([helperId]);
+        if (state.currentStage !== "bootstrap-stop-intent") {
+          persist("bootstrap-stop-intent", true);
+        }
+        await docker.stopContainer(helperId);
+      } else if (state.currentStage !== "bootstrap-stop-intent") {
+        throw new Error("Bootstrap helper stopped without a durable stop intent");
+      }
+      const stopped = await inspectHelperByRecordedIdentity(false);
+      if (stopped === undefined) {
+        throw new Error("Bootstrap helper disappeared during stop");
+      }
+      verifyStoppedBootstrapContainerInspection(
+        helperSpec(),
+        stopped,
+        helperId,
+        pinnedImage,
+        integration().bootstrapStartedAt!,
+      );
+      persist("bootstrap-stopped", false, {
+        bootstrapStoppedAt: integration().bootstrapStoppedAt ?? new Date().toISOString(),
+      });
+    }
+
+    if (
+      state.currentStage === "bootstrap-stopped" ||
+      state.currentStage === "bootstrap-remove-intent"
+    ) {
+      if (state.currentStage !== "bootstrap-remove-intent") {
+        const stopped = await inspectHelperByRecordedIdentity(false);
+        if (stopped === undefined) {
+          throw new Error("Bootstrap helper disappeared before removal intent");
+        }
+        verifyStoppedBootstrapContainerInspection(
+          helperSpec(),
+          stopped,
+          helperId,
+          pinnedImage,
+          integration().bootstrapStartedAt!,
+        );
+        await assertFinalTargetCreated([helperId]);
+        persist("bootstrap-remove-intent", true);
+      }
+      const helper = await inspectHelperByRecordedIdentity(true);
+      if (helper !== undefined) {
+        verifyStoppedBootstrapContainerInspection(
+          helperSpec(),
+          helper,
+          helperId,
+          pinnedImage,
+          integration().bootstrapStartedAt!,
+        );
+        await assertFinalTargetCreated([helperId]);
+        await docker.removeContainer(helperId);
+      }
+      if ((await docker.listBootstrapContainerIdsByExactName(
+        integration().bootstrapContainerName,
+      )).length !== 0) {
+        throw new Error("Bootstrap helper name remains occupied after removal");
+      }
+      await assertFinalTargetCreated([]);
+      persist("bootstrap-removed", false, {
+        bootstrapRemovedAt: integration().bootstrapRemovedAt ?? new Date().toISOString(),
+      });
+    }
+
+    if (
+      state.currentStage === "bootstrap-removed" ||
+      state.currentStage === "secret-source-delete-intent"
+    ) {
+      if (state.currentStage !== "secret-source-delete-intent") {
+        await assertFinalTargetCreated([]);
+        persist("secret-source-delete-intent", true);
+      }
+      const secretPath = integration().bootstrapSecretDirectory!;
+      if (lstatOrNull(secretPath) !== null) {
+        verifyBootstrapRecoverySecretMetadata(
+          state,
+          secretState,
+          context.secretParent,
+          "recovery",
+          dependencies.enumerateHostIdentityGroups,
+        );
+        removeBootstrapSecretSource(secretPath);
+      }
+      verifyContinuationBootstrapSecretRemoval(
+        state,
+        secretState,
+        context.secretParent,
+        dependencies.enumerateHostIdentityGroups,
+      );
+      await assertFinalTargetCreated([]);
+      persist("secret-source-deleted", false, {
+        secretSourceDeletedAt: integration().secretSourceDeletedAt ?? new Date().toISOString(),
+      });
+    }
+
+    if (
+      state.currentStage === "secret-source-deleted" ||
+      state.currentStage === "final-start-intent"
+    ) {
+      if (state.currentStage !== "final-start-intent") {
+        verifyContinuationBootstrapSecretRemoval(
+          state,
+          secretState,
+          context.secretParent,
+          dependencies.enumerateHostIdentityGroups,
+        );
+        await assertFinalTargetCreated([]);
+        persist("final-start-intent", true);
+      }
+      const finalBeforeStart = await docker.inspectContainer(finalContainerId);
+      if (finalBeforeStart.State.Running) {
+        const attestation = await verifyFinalStartedTarget(
+          docker,
+          target,
+          finalContainerId,
+        );
+        verifyRecoveredRunningTargetAgainstManifest(attestation, resource);
+      } else {
+        if (
+          state.currentStage !== "final-start-intent" ||
+          finalBeforeStart.State.Status !== "created"
+        ) {
+          throw new Error("Final target lifecycle does not match the durable start intent");
+        }
+        await assertFinalTargetCreated([]);
+        await docker.startContainer(finalContainerId);
+        await docker.waitForReady(finalContainerId);
+      }
+      await assertFinalTargetRunning();
+      persist("final-running", false, {
+        finalStartedAt: integration().finalStartedAt ?? new Date().toISOString(),
+      });
+    }
+
+    if (
+      state.currentStage === "final-running" ||
+      state.currentStage === "final-attested"
+    ) {
+      await assertFinalTargetRunning();
+      await docker.waitForReady(finalContainerId);
+      await verifyFinalTargetRole(
+        docker,
+        finalContainerId,
+        integration(),
+        otherDatabaseName,
+      );
+      const clusterIdentity = parsePostgresSystemIdentifier(
+        await docker.execContainer(finalContainerId, [
+          "pg_controldata",
+          postgresDataDirectory,
+        ]),
+      );
+      if (clusterIdentity !== integration().clusterIdentity) {
+        throw new Error("Final target cluster identity differs from the retired helper");
+      }
+      const verificationOutput = await docker.execContainer(finalContainerId, [
+        "psql",
+        "-X",
+        "-q",
+        "-At",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-U",
+        integration().roleName,
+        "-d",
+        integration().databaseName,
+        "-c",
+        buildBootstrapContinuationDatabaseVerificationSql(
+          integration(),
+          otherDatabaseName,
+          clusterIdentity,
+        ),
+      ]);
+      const verification = parseDatabaseInitializationVerification(
+        verificationOutput,
+      );
+      verifyDatabaseInitialization(verification, integration());
+      verifyBootstrapRetiredLogin(await docker.execContainer(finalContainerId, [
+        "psql",
+        "-X",
+        "-q",
+        "-At",
+        "-v",
+        "ON_ERROR_STOP=1",
+        "-U",
+        integration().roleName,
+        "-d",
+        integration().databaseName,
+        "-c",
+        buildBootstrapRetiredLoginVerificationSql(),
+      ]));
+      verifyContinuationBootstrapSecretRemoval(
+        state,
+        secretState,
+        context.secretParent,
+        dependencies.enumerateHostIdentityGroups,
+      );
+      await assertFinalTargetRunning();
+      persist("final-attested", false, {
+        finalStartedAt: integration().finalStartedAt ?? new Date().toISOString(),
+        finalAttestedAt: integration().finalAttestedAt ?? new Date().toISOString(),
+        readyAt: integration().readyAt ?? new Date().toISOString(),
+      });
+    }
+  } catch {
+    const stage = state.currentStage ?? context.stage;
+    throw new BootstrapOperationError(stage, stateStore.manifestPath, state);
+  }
+
+  const recovery: BootstrapCreatedRecoveryContext = {
+    checkpoint: "rehearsal-bootstrap-intent",
+    resumeTargetIndex: 1,
+    stateDirectory: context.stateDirectory,
+    daemonId: context.daemonId,
+    resourceManifest: context.resourceManifest,
+    bootstrapState: state,
+    secretState,
+    reportCommand: "continue-running-bootstrap-recovery",
+  };
+  return runBootstrapWorkflow(docker, options, dependencies, recovery);
+}
+
 async function verifyRecoveredDockerResources(
   docker: DockerBootstrapAdapter,
   daemonId: string,
@@ -8341,20 +9636,13 @@ async function verifyFinalTargetRole(
   if (bootstrapLoginSucceeded) {
     throw new Error("Bootstrap superuser login remained usable");
   }
-  const clusterIdentity = await docker.execContainer(containerId, [
-    "psql",
-    "-X",
-    "-At",
-    "-v",
-    "ON_ERROR_STOP=1",
-    "-U",
-    state.roleName,
-    "-d",
-    state.databaseName,
-    "-c",
-    "SELECT system_identifier::text FROM pg_control_system();",
-  ]);
-  if (clusterIdentity.trim() !== state.clusterIdentity) {
+  const clusterIdentity = parsePostgresSystemIdentifier(
+    await docker.execContainer(containerId, [
+      "pg_controldata",
+      postgresDataDirectory,
+    ]),
+  );
+  if (clusterIdentity !== state.clusterIdentity) {
     throw new Error("Final PostgreSQL cluster identity changed");
   }
 }
@@ -8424,6 +9712,38 @@ export async function recoverBootstrapPostgresTargets(
   return runBootstrapWorkflow(docker, options, dependencies, recovery);
 }
 
+export async function recoverRunningBootstrapPostgresTargets(
+  docker: DockerBootstrapAdapter,
+  options: BootstrapProvisioningOptions,
+): Promise<BootstrapProvisioningReport> {
+  const dependencies = productionBootstrapWorkflowDependencies;
+  const recovery = await prepareBootstrapCreatedRecovery(
+    docker,
+    options,
+    dependencies,
+    true,
+  );
+  return runBootstrapWorkflow(docker, options, dependencies, recovery);
+}
+
+export async function continueRunningBootstrapPostgresTargets(
+  docker: DockerBootstrapAdapter,
+  options: BootstrapProvisioningOptions,
+): Promise<BootstrapProvisioningReport> {
+  const dependencies = productionBootstrapWorkflowDependencies;
+  const context = await prepareRunningBootstrapContinuation(
+    docker,
+    options,
+    dependencies,
+  );
+  return executeRunningBootstrapContinuation(
+    docker,
+    options,
+    dependencies,
+    context,
+  );
+}
+
 /**
  * @internal Deterministic identity source for provisioner workflow tests only.
  * The CLI uses the production wrappers above and never calls this harness.
@@ -8450,6 +9770,34 @@ export function createBootstrapWorkflowTestHarness(
         false,
       );
       return runBootstrapWorkflow(docker, options, dependencies, recovery);
+    },
+    recoverRunningBootstrapPostgresTargets: async (
+      docker: DockerBootstrapAdapter,
+      options: BootstrapProvisioningOptions,
+    ) => {
+      const recovery = await prepareBootstrapCreatedRecovery(
+        docker,
+        options,
+        dependencies,
+        true,
+      );
+      return runBootstrapWorkflow(docker, options, dependencies, recovery);
+    },
+    continueRunningBootstrapPostgresTargets: async (
+      docker: DockerBootstrapAdapter,
+      options: BootstrapProvisioningOptions,
+    ) => {
+      const context = await prepareRunningBootstrapContinuation(
+        docker,
+        options,
+        dependencies,
+      );
+      return executeRunningBootstrapContinuation(
+        docker,
+        options,
+        dependencies,
+        context,
+      );
     },
     repairBootstrapStartFailure: (
       docker: DockerBootstrapAdapter,
@@ -8903,12 +10251,28 @@ async function runBootstrapWorkflow(
       if (bootstrapImage === null) {
         throw new Error("Pinned PostgreSQL image disappeared during bootstrap");
       }
+      const runningHelperRecovery = recovery?.runningHelper !== undefined &&
+        targetIndex === recovery.resumeTargetIndex;
       verifyBootstrapContainerInspection(
         bootstrapSpec,
         bootstrapContainer,
         bootstrapImage,
+        runningHelperRecovery,
       );
-      if (
+      if (runningHelperRecovery) {
+        verifyStartedBootstrapContainerInspection(
+          bootstrapSpec,
+          bootstrapContainer,
+          bootstrapId,
+          bootstrapImage,
+        );
+        if (
+          new Date(Date.parse(bootstrapContainer.State.StartedAt!)).toISOString() !==
+            recovery!.runningHelper!.startedAt
+        ) {
+          throw new Error("Recorded running bootstrap helper start identity changed");
+        }
+      } else if (
         recovery !== undefined &&
         targetIndex === recovery.resumeTargetIndex &&
         (bootstrapContainer.Id !== bootstrapId ||
@@ -8920,31 +10284,43 @@ async function runBootstrapWorkflow(
         throw new Error("Recorded integration bootstrap container is not in the supported never-started state");
       }
 
-      await docker.startContainer(bootstrapId);
-      await docker.waitForReady(bootstrapId);
-      const startedBootstrapContainer = await docker.inspectBootstrapContainer(
-        bootstrapId,
-      );
-      verifyStartedBootstrapContainerInspection(
-        bootstrapSpec,
-        startedBootstrapContainer,
-        bootstrapId,
-        bootstrapImage,
-      );
-      state = updateBootstrapTarget(state, target.purpose, {
-        bootstrapStartedAt: new Date().toISOString(),
-      });
-      state = withBootstrapStateUpdate(state, {
-        status: "creating",
-        currentStage: "bootstrap-running",
-        failureStage: undefined,
-        uncertain: undefined,
-        pendingResource: pendingBootstrap,
-      });
-      stateStore.write(state);
-
-      if (recovery !== undefined && targetIndex === 0) {
-        const otherTarget = state.targets[1]!;
+      if (!runningHelperRecovery) {
+        await docker.startContainer(bootstrapId);
+        await docker.waitForBootstrapReady(bootstrapId);
+        const startedBootstrapContainer = await docker.inspectBootstrapContainer(
+          bootstrapId,
+        );
+        verifyStartedBootstrapContainerInspection(
+          bootstrapSpec,
+          startedBootstrapContainer,
+          bootstrapId,
+          bootstrapImage,
+        );
+        await verifyBootstrapNoneNetworkAgainstDaemon(
+          docker,
+          startedBootstrapContainer,
+        );
+        state = updateBootstrapTarget(state, target.purpose, {
+          bootstrapStartedAt: new Date().toISOString(),
+        });
+        state = withBootstrapStateUpdate(state, {
+          status: "creating",
+          currentStage: "bootstrap-running",
+          failureStage: undefined,
+          uncertain: undefined,
+          pendingResource: pendingBootstrap,
+        });
+        stateStore.write(state);
+      } else {
+        await docker.waitForBootstrapReady(bootstrapId);
+        const confirmed = await docker.inspectBootstrapContainer(bootstrapId);
+        verifyStartedBootstrapContainerInspection(
+          bootstrapSpec,
+          confirmed,
+          bootstrapId,
+          bootstrapImage,
+        );
+        await verifyBootstrapNoneNetworkAgainstDaemon(docker, confirmed);
         const probeOutput = await docker.execContainer(bootstrapId, [
           "psql",
           "-X",
@@ -8957,13 +10333,50 @@ async function runBootstrapWorkflow(
           "-d",
           "postgres",
           "-c",
-          buildBootstrapInitializationProbeSql(target, otherTarget),
+          buildBootstrapInitializationProbeSql(target, state.targets[1]!),
         ]);
-        verifyBootstrapInitializationProbe(
-          parseBootstrapInitializationProbe(probeOutput),
-        );
+        const probe = parseBootstrapInitializationProbe(probeOutput);
+        verifyBootstrapInitializationProbe(probe);
+        if (probe.clusterIdentity !== recovery!.runningHelper!.clusterIdentity) {
+          throw new Error("Bootstrap PostgreSQL cluster identity changed after preflight");
+        }
+        state = updateBootstrapTarget(state, target.purpose, {
+          bootstrapStartedAt: recovery!.runningHelper!.startedAt,
+          bootstrapRecoveryVerifiedAt: new Date().toISOString(),
+          clusterIdentity: probe.clusterIdentity,
+        });
       }
 
+      if (recovery !== undefined && targetIndex === 0) {
+        if (!runningHelperRecovery) {
+          const probeOutput = await docker.execContainer(bootstrapId, [
+            "psql",
+            "-X",
+            "-q",
+            "-At",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            buildBootstrapInitializationProbeSql(target, state.targets[1]!),
+          ]);
+          verifyBootstrapInitializationProbe(
+            parseBootstrapInitializationProbe(probeOutput),
+          );
+        }
+      }
+
+      state = withBootstrapStateUpdate(state, {
+        status: "creating",
+        currentStage: "bootstrap-running",
+        failureStage: undefined,
+        uncertain: true,
+        pendingResource: pendingBootstrap,
+      });
+      stateStore.write(state);
       await docker.execContainer(bootstrapId, [
         "psql",
         "-X",
@@ -8981,6 +10394,7 @@ async function runBootstrapWorkflow(
       });
       state = withBootstrapStateUpdate(state, {
         currentStage: "database-initialized",
+        uncertain: undefined,
         pendingResource: pendingBootstrap,
       });
       stateStore.write(state);
@@ -9008,6 +10422,12 @@ async function runBootstrapWorkflow(
         verificationOutput,
       );
       verifyDatabaseInitialization(verification, plan);
+      if (
+        recovery?.runningHelper !== undefined &&
+        verification.clusterIdentity !== recovery.runningHelper.clusterIdentity
+      ) {
+        throw new Error("Verified PostgreSQL cluster identity changed after initialization");
+      }
       state = updateBootstrapTarget(state, target.purpose, {
         clusterIdentity: verification.clusterIdentity,
         databaseVerifiedAt: new Date().toISOString(),
@@ -9017,6 +10437,50 @@ async function runBootstrapWorkflow(
         pendingResource: pendingBootstrap,
       });
       stateStore.write(state);
+
+      if (runningHelperRecovery) {
+        state = withBootstrapStateUpdate(state, {
+          currentStage: "bootstrap-retirement-intent",
+          uncertain: true,
+          pendingResource: pendingBootstrap,
+        });
+        stateStore.write(state);
+        const retirementOutput = await docker.execContainer(bootstrapId, [
+          "psql",
+          "-X",
+          "-q",
+          "-At",
+          "-v",
+          "ON_ERROR_STOP=1",
+          "-U",
+          "postgres",
+          "-d",
+          "postgres",
+          "-c",
+          buildBootstrapRetirementSql(),
+        ]);
+        verifyBootstrapRetirement(retirementOutput);
+        state = updateBootstrapTarget(state, target.purpose, {
+          bootstrapRetiredAt: new Date().toISOString(),
+        });
+        state = withBootstrapStateUpdate(state, {
+          status: "partial",
+          currentStage: "bootstrap-retired",
+          failureStage: "bootstrap-retired",
+          uncertain: undefined,
+          pendingResource: pendingBootstrap,
+        });
+        stateStore.write(state);
+        return {
+          command: "recover-running-bootstrap",
+          status: "partial",
+          daemonId,
+          bootstrapStatePath: stateStore.manifestPath,
+          secretStatePath: secretStore.manifestPath,
+          manifest: state,
+          secretState: secretState!,
+        };
+      }
 
       state = withBootstrapStateUpdate(state, {
         currentStage: "bootstrap-retirement-intent",
@@ -9142,7 +10606,12 @@ async function runBootstrapWorkflow(
     });
     stateStore.write(state);
     return {
-      command: recovery === undefined ? "bootstrap" : "recover-bootstrap",
+      command: recovery === undefined
+        ? "bootstrap"
+        : recovery.reportCommand ??
+          (recovery.runningHelper === undefined
+          ? "recover-bootstrap"
+          : "recover-running-bootstrap"),
       status: "complete",
       daemonId,
       bootstrapStatePath: stateStore.manifestPath,
@@ -9162,6 +10631,7 @@ async function runBootstrapWorkflow(
     const uncertain = stage === "bootstrap-secret-metadata-intent" ||
         stage === "bootstrap-repair-intent" ||
         stage === "bootstrap-retirement-intent" ||
+        stage === "bootstrap-running" && state.uncertain === true ||
         stage === "bootstrap-intent" &&
           (
             state.targets[1]!.bootstrapSecretMetadataRepairedAt !== undefined ||
@@ -9205,8 +10675,12 @@ interface ParsedCliCommand {
     | "diagnose"
     | "bootstrap"
     | "recover-bootstrap"
+    | "recover-running-bootstrap"
+    | "continue-running-bootstrap-recovery"
     | "repair-bootstrap-start-failure"
     | "check-bootstrap-recovery"
+    | "check-running-bootstrap-recovery"
+    | "check-running-bootstrap-continuation"
     | "unsupported";
   readonly runIds?: readonly [string, string];
   readonly exclusiveDaemonControlConfirmed?: boolean;
@@ -9330,6 +10804,76 @@ function parseCliCommand(args: readonly string[], runIdFactory: () => string): P
     }
     return { command: "recover-bootstrap", stateDirectory, secretParent };
   }
+  if (args[0] === "recover-running-bootstrap") {
+    let stateDirectory: string | undefined;
+    let secretParent: string | undefined;
+    for (let index = 1; index < args.length; index += 1) {
+      const option = args[index];
+      if (option !== "--state-dir" && option !== "--secret-parent") {
+        return { command: "unsupported", error: "Unsupported provisioner command or option" };
+      }
+      const value = args[index + 1];
+      if (!value) {
+        return { command: "unsupported", error: "Running-helper recovery option is missing a value" };
+      }
+      if (option === "--state-dir") {
+        if (stateDirectory !== undefined) {
+          return { command: "unsupported", error: "Running-helper state directory option was repeated" };
+        }
+        stateDirectory = value;
+      } else {
+        if (secretParent !== undefined) {
+          return { command: "unsupported", error: "Running-helper secret parent option was repeated" };
+        }
+        secretParent = value;
+      }
+      index += 1;
+    }
+    if (stateDirectory === undefined) {
+      return {
+        command: "unsupported",
+        error: "Recover-running-bootstrap requires --state-dir",
+      };
+    }
+    return { command: "recover-running-bootstrap", stateDirectory, secretParent };
+  }
+  if (args[0] === "continue-running-bootstrap-recovery") {
+    let stateDirectory: string | undefined;
+    let secretParent: string | undefined;
+    for (let index = 1; index < args.length; index += 1) {
+      const option = args[index];
+      if (option !== "--state-dir" && option !== "--secret-parent") {
+        return { command: "unsupported", error: "Unsupported provisioner command or option" };
+      }
+      const value = args[index + 1];
+      if (!value) {
+        return { command: "unsupported", error: "Continuation option is missing a value" };
+      }
+      if (option === "--state-dir") {
+        if (stateDirectory !== undefined) {
+          return { command: "unsupported", error: "Continuation state directory option was repeated" };
+        }
+        stateDirectory = value;
+      } else {
+        if (secretParent !== undefined) {
+          return { command: "unsupported", error: "Continuation secret parent option was repeated" };
+        }
+        secretParent = value;
+      }
+      index += 1;
+    }
+    if (stateDirectory === undefined) {
+      return {
+        command: "unsupported",
+        error: "Continue-running-bootstrap-recovery requires --state-dir",
+      };
+    }
+    return {
+      command: "continue-running-bootstrap-recovery",
+      stateDirectory,
+      secretParent,
+    };
+  }
   if (args[0] === "repair-bootstrap-start-failure") {
     let stateDirectory: string | undefined;
     let secretParent: string | undefined;
@@ -9408,6 +10952,80 @@ function parseCliCommand(args: readonly string[], runIdFactory: () => string): P
       };
     }
     return { command: "check-bootstrap-recovery", stateDirectory, secretParent };
+  }
+  if (args[0] === "check-running-bootstrap-recovery") {
+    let stateDirectory: string | undefined;
+    let secretParent: string | undefined;
+    for (let index = 1; index < args.length; index += 1) {
+      const option = args[index];
+      if (option !== "--state-dir" && option !== "--secret-parent") {
+        return { command: "unsupported", error: "Unsupported provisioner command or option" };
+      }
+      const value = args[index + 1];
+      if (!value) {
+        return { command: "unsupported", error: "Running-helper recovery check option is missing a value" };
+      }
+      if (option === "--state-dir") {
+        if (stateDirectory !== undefined) {
+          return { command: "unsupported", error: "Running-helper recovery check state directory option was repeated" };
+        }
+        stateDirectory = value;
+      } else {
+        if (secretParent !== undefined) {
+          return { command: "unsupported", error: "Running-helper recovery check secret parent option was repeated" };
+        }
+        secretParent = value;
+      }
+      index += 1;
+    }
+    if (stateDirectory === undefined) {
+      return {
+        command: "unsupported",
+        error: "Check-running-bootstrap-recovery requires --state-dir",
+      };
+    }
+    return {
+      command: "check-running-bootstrap-recovery",
+      stateDirectory,
+      secretParent,
+    };
+  }
+  if (args[0] === "check-running-bootstrap-continuation") {
+    let stateDirectory: string | undefined;
+    let secretParent: string | undefined;
+    for (let index = 1; index < args.length; index += 1) {
+      const option = args[index];
+      if (option !== "--state-dir" && option !== "--secret-parent") {
+        return { command: "unsupported", error: "Unsupported provisioner command or option" };
+      }
+      const value = args[index + 1];
+      if (!value) {
+        return { command: "unsupported", error: "Continuation check option is missing a value" };
+      }
+      if (option === "--state-dir") {
+        if (stateDirectory !== undefined) {
+          return { command: "unsupported", error: "Continuation check state directory option was repeated" };
+        }
+        stateDirectory = value;
+      } else {
+        if (secretParent !== undefined) {
+          return { command: "unsupported", error: "Continuation check secret parent option was repeated" };
+        }
+        secretParent = value;
+      }
+      index += 1;
+    }
+    if (stateDirectory === undefined) {
+      return {
+        command: "unsupported",
+        error: "Check-running-bootstrap-continuation requires --state-dir",
+      };
+    }
+    return {
+      command: "check-running-bootstrap-continuation",
+      stateDirectory,
+      secretParent,
+    };
   }
   if (args[0] === "create") {
     let stateDirectory: string | undefined;
@@ -9570,6 +11188,55 @@ async function runProvisionerCliWithDependencies(
       writeOutput(JSON.stringify(report, null, 2));
       return 0;
     }
+    if (command.command === "recover-running-bootstrap") {
+      if (!isDockerBootstrapAdapter(docker)) {
+        writeError(JSON.stringify({ error: "Running-helper recovery adapter is unavailable" }));
+        return 2;
+      }
+      const bootstrapOptions: BootstrapProvisioningOptions = {
+        environment,
+        stateDirectory: command.stateDirectory!,
+        secretParent: command.secretParent,
+      };
+      const recovery = await prepareBootstrapCreatedRecovery(
+        docker,
+        bootstrapOptions,
+        dependencies,
+        true,
+      );
+      const report = await runBootstrapWorkflow(
+        docker,
+        bootstrapOptions,
+        dependencies,
+        recovery,
+      );
+      writeOutput(JSON.stringify(report, null, 2));
+      return 0;
+    }
+    if (command.command === "continue-running-bootstrap-recovery") {
+      if (!isDockerBootstrapAdapter(docker)) {
+        writeError(JSON.stringify({ error: "Running-helper continuation adapter is unavailable" }));
+        return 2;
+      }
+      const bootstrapOptions: BootstrapProvisioningOptions = {
+        environment,
+        stateDirectory: command.stateDirectory!,
+        secretParent: command.secretParent,
+      };
+      const context = await prepareRunningBootstrapContinuation(
+        docker,
+        bootstrapOptions,
+        dependencies,
+      );
+      const report = await executeRunningBootstrapContinuation(
+        docker,
+        bootstrapOptions,
+        dependencies,
+        context,
+      );
+      writeOutput(JSON.stringify(report, null, 2));
+      return 0;
+    }
     if (command.command === "repair-bootstrap-start-failure") {
       if (!isDockerBootstrapAdapter(docker)) {
         writeError(JSON.stringify({ error: "Bootstrap repair adapter is unavailable" }));
@@ -9597,6 +11264,40 @@ async function runProvisionerCliWithDependencies(
       writeOutput(JSON.stringify({
         status: "ready",
         stage: "preflight-complete",
+      }));
+      return 0;
+    }
+    if (command.command === "check-running-bootstrap-recovery") {
+      if (!isDockerBootstrapAdapter(docker)) {
+        throw new BootstrapRecoveryPreflightError(
+          "bootstrap-container-inspection-and-parsing",
+        );
+      }
+      await prepareBootstrapCreatedRecovery(docker, {
+        environment,
+        stateDirectory: command.stateDirectory!,
+        secretParent: command.secretParent,
+      }, dependencies, true);
+      writeOutput(JSON.stringify({
+        status: "ready",
+        stage: "running-helper-read-only-preflight-complete",
+      }));
+      return 0;
+    }
+    if (command.command === "check-running-bootstrap-continuation") {
+      if (!isDockerBootstrapAdapter(docker)) {
+        throw new BootstrapRecoveryPreflightError(
+          "retired-bootstrap-continuation-validation",
+        );
+      }
+      await prepareRunningBootstrapContinuation(docker, {
+        environment,
+        stateDirectory: command.stateDirectory!,
+        secretParent: command.secretParent,
+      }, dependencies);
+      writeOutput(JSON.stringify({
+        status: "ready",
+        stage: "running-helper-continuation-read-only-preflight-complete",
       }));
       return 0;
     }

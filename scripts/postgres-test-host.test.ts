@@ -318,6 +318,7 @@ function createCompleteProtectedFixture() {
     bootstrapStartedAt: updatedAt,
     databaseInitializedAt: updatedAt,
     databaseVerifiedAt: updatedAt,
+    bootstrapRetiredAt: updatedAt,
     bootstrapStoppedAt: updatedAt,
     bootstrapRemovedAt: updatedAt,
     secretSourceDeletedAt: updatedAt,
