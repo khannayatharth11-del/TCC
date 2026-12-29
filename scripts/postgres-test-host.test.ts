@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
@@ -20,6 +22,7 @@ import {
   APPROVED_POSTGRES_RUNNER_IMAGE,
   APPROVED_POSTGRES_RUNNER_IMAGE_DIGEST,
   APPROVED_POSTGRES_IMAGE_DIGEST,
+  POSTGRES_RUNNER_HOLD_COMMAND,
   disposablePostgresNetworkAlias,
   disposablePostgresVolumeName,
   parseDisposablePostgresTarget,
@@ -37,6 +40,8 @@ import {
 } from "./postgres-test-provisioner";
 import {
   buildPostgresRunnerCreateArguments,
+  buildPostgresRunnerWorkloadExecArguments,
+  createPostgresRunnerWorkspace,
   isPathWithinDirectory,
   runPostgresTestRunner,
   resolvePostgresRunnerDependenciesRoot,
@@ -452,10 +457,25 @@ interface WorkspaceFixture {
 interface FakeAdapterOptions {
   createError?: boolean;
   partialCreate?: boolean;
-  waitError?: boolean;
   collisionError?: boolean;
   startResult?: DockerCommandResult;
+  workloadResult?: DockerCommandResult;
   extraRunnerNetwork?: boolean;
+  extraCreatedNetworkMember?: boolean;
+  extraRuntimeNetworkMember?: boolean;
+  extraNetworkAfterWorkload?: boolean;
+  missingDatabaseEndpoint?: boolean;
+  missingRunnerNetworkMember?: boolean;
+  missingRunnerContainerEndpoint?: boolean;
+  wrongRuntimeNetworkId?: boolean;
+  wrongRuntimeNetworkName?: boolean;
+  wrongRunnerNetworkId?: boolean;
+  wrongRunnerEndpoint?: boolean;
+  wrongRunnerIdentity?: boolean;
+  unauthorizedStartupCommand?: boolean;
+  runtimeStartupCommandMismatch?: boolean;
+  unexpectedGroupAdd?: boolean;
+  runnerExitsBeforeAuthorization?: boolean;
   runnerTmpfsValue?: string;
   events?: string[];
 }
@@ -464,13 +484,18 @@ interface FakeAdapterState {
   adapter: PostgresRunnerHostAdapter;
   createArgs?: string[];
   createEnvironment?: NodeJS.ProcessEnv;
+  workloadArgs?: string[];
   secretFile?: string;
   secretExistedDuringCreate: boolean;
   secretModeDuringCreate?: number;
   secretContentsDuringCreate?: string;
   runnerRemoved: boolean;
   createAttempted: boolean;
+  startAttempted: boolean;
+  workloadExecuted: boolean;
+  runnerContainerInspectionCount: number;
   runnerNetworkInspected: boolean;
+  runtimeNetworkInspected: boolean;
   preflightTargetsInspected: string[];
 }
 
@@ -583,51 +608,72 @@ function makeRunnerContainer(
   containerId: string,
   proof: DisposablePostgresContainerProof,
   workspace: DisposablePostgresRunnerWorkspace,
-  extraNetwork = false,
+  runnerStarted: boolean,
+  options: FakeAdapterOptions,
   tmpfsValue = "rw,noexec,nosuid,nodev,size=536870912,mode=1777",
 ): DockerContainerInspection {
-  const operation = args[args.length - 1] as PostgresRunnerOperation;
+  const operationLabel = args.find((argument) =>
+    argument.startsWith("com.cyberconnect.postgres-runner.operation=")
+  );
+  const operation = operationLabel?.split("=")[1] as PostgresRunnerOperation | undefined;
+  assert.ok(operation);
+  const networkId = argumentAfter(args, "--network");
+  const runnerName = argumentAfter(args, "--name");
   const secretSource = mountSource(args, "/run/secrets/postgres-test.json");
   const hostMounts = [
-    { Type: "bind", Source: workspace.sourceRoot, Target: "/workspace", ReadOnly: true },
+    { Type: "bind" as const, Source: workspace.sourceRoot, Target: "/workspace", ReadOnly: true },
     {
-      Type: "bind",
+      Type: "bind" as const,
       Source: workspace.dependenciesRoot,
       Target: "/workspace/node_modules",
       ReadOnly: true,
     },
     {
-      Type: "bind",
+      Type: "bind" as const,
       Source: secretSource,
       Target: "/run/secrets/postgres-test.json",
       ReadOnly: true,
     },
   ];
-  const networkSettings: DockerContainerInspection["NetworkSettings"]["Networks"] = {
-    [proof.networkName]: {
-      NetworkID: proof.networkId,
-      IPAddress: "172.30.0.3",
-      Aliases: [],
-    },
-  };
-  if (extraNetwork) {
-    networkSettings!.unexpected = { NetworkID: "external-network", IPAddress: "192.168.10.2" };
+  const runnerEndpointId = "f".repeat(64);
+  const runnerAddress = options.wrongRunnerEndpoint ? "172.30.0.4" : "172.30.0.3";
+  let networkSettings: DockerContainerInspection["NetworkSettings"]["Networks"] =
+    runnerStarted && !options.missingRunnerContainerEndpoint
+      ? {
+        [proof.networkName]: {
+          NetworkID: options.wrongRunnerNetworkId ? "wrong-network" : networkId,
+          EndpointID: options.wrongRunnerEndpoint ? "a".repeat(64) : runnerEndpointId,
+          IPAddress: runnerAddress,
+          Aliases: [],
+        },
+      }
+      : null;
+  if (options.extraRunnerNetwork) {
+    networkSettings ??= {};
+    networkSettings.unexpected = { NetworkID: "external-network", IPAddress: "192.168.10.2" };
   }
   const imageId = runnerImage().Id!;
   return {
-    Id: containerId,
+    Id: options.wrongRunnerIdentity && runnerStarted ? "c".repeat(64) : containerId,
+    Name: `/${runnerName}`,
     Image: imageId,
+    Path: "docker-entrypoint.sh",
+    Args: options.unauthorizedStartupCommand
+      ? ["node", "-e", "process.exit(0)"]
+      : options.runtimeStartupCommandMismatch && runnerStarted
+      ? ["node", "-e", "process.exit(0)"]
+      : [...POSTGRES_RUNNER_HOLD_COMMAND],
     Created: new Date().toISOString(),
-    State: { Running: false },
+    RestartCount: 0,
+    State: runnerStarted && !options.runnerExitsBeforeAuthorization
+      ? { Running: true, Status: "running" }
+      : { Running: false, Status: runnerStarted ? "exited" : "created" },
     Config: {
       Image: APPROVED_POSTGRES_RUNNER_IMAGE,
       Entrypoint: ["docker-entrypoint.sh"],
-      Cmd: [
-        "node",
-        "/workspace/node_modules/tsx/dist/cli.mjs",
-        "/workspace/scripts/postgres-test-runner.ts",
-        operation,
-      ],
+      Cmd: options.unauthorizedStartupCommand
+        ? ["node", "-e", "process.exit(0)"]
+        : [...POSTGRES_RUNNER_HOLD_COMMAND],
       Env: [
         "NODE_ENV=test",
         "HOME=/tmp",
@@ -651,8 +697,9 @@ function makeRunnerContainer(
       Devices: [],
       CapAdd: [],
       CapDrop: ["ALL"],
+      GroupAdd: options.unexpectedGroupAdd ? ["0"] : [],
       Privileged: false,
-      NetworkMode: proof.networkName,
+      NetworkMode: networkId,
       RestartPolicy: { Name: "no" },
       PortBindings: null,
       ReadonlyRootfs: true,
@@ -713,22 +760,32 @@ function makeFakeAdapter(
   const state = {
     createArgs: undefined as string[] | undefined,
     createEnvironment: undefined as NodeJS.ProcessEnv | undefined,
+    workloadArgs: undefined as string[] | undefined,
     secretFile: undefined as string | undefined,
     secretExistedDuringCreate: false,
     secretModeDuringCreate: undefined as number | undefined,
     secretContentsDuringCreate: undefined as string | undefined,
     runnerRemoved: false,
     createAttempted: false,
+    startAttempted: false,
+    workloadExecuted: false,
+    runnerContainerInspectionCount: 0,
     runnerNetworkInspected: false,
+    runtimeNetworkInspected: false,
     preflightTargetsInspected: [] as string[],
   };
+  let currentRunnerStarted = false;
 
   const commands: DockerCommandAdapter = {
     exec(args: string[], commandOptions: DockerCommandOptions): string {
       if (args[0] === "create") {
         state.createAttempted = true;
+        state.runnerRemoved = false;
+        currentRunnerStarted = false;
+        state.runnerContainerInspectionCount = 0;
         state.createArgs = args;
         state.createEnvironment = commandOptions.env;
+        options.events?.push("create");
         state.secretFile = mountSource(args, "/run/secrets/postgres-test.json");
         state.secretExistedDuringCreate = existsSync(state.secretFile);
         if (state.secretExistedDuringCreate) {
@@ -740,12 +797,10 @@ function makeFakeAdapter(
         }
         return runnerContainerId;
       }
-      if (args[0] === "wait") {
-        if (options.waitError) throw new Error("mock Docker wait failure");
-        return "0";
-      }
       if (args[0] === "rm") {
         state.runnerRemoved = true;
+        currentRunnerStarted = false;
+        options.events?.push("remove");
         return "";
       }
       throw new Error(`unexpected Docker exec command: ${args[0]}`);
@@ -757,7 +812,17 @@ function makeFakeAdapter(
           : { status: 0, stdout: "", stderr: "" };
       }
       if (args[0] === "start") {
-        return options.startResult ?? { status: 0, stdout: "", stderr: "" };
+        state.startAttempted = true;
+        options.events?.push("start");
+        const result = options.startResult ?? { status: 0, stdout: "", stderr: "" };
+        currentRunnerStarted = result.status === 0;
+        return result;
+      }
+      if (args[0] === "exec") {
+        state.workloadExecuted = true;
+        state.workloadArgs = args;
+        options.events?.push("workload");
+        return options.workloadResult ?? { status: 0, stdout: "", stderr: "" };
       }
       throw new Error(`unexpected Docker spawn command: ${args[0]}`);
     },
@@ -777,39 +842,83 @@ function makeFakeAdapter(
     inspectRunnerImage: runnerImage,
     inspectRunnerContainer(id) {
       if (!state.createArgs) throw new Error("runner create arguments were not captured");
+      state.runnerContainerInspectionCount += 1;
+      const networkId = argumentAfter(state.createArgs, "--network");
+      const proof = networkId === integrationProof.networkId ? integrationProof : rehearsalProof;
+      const inspectOptions = {
+        ...options,
+        wrongRunnerIdentity:
+          options.wrongRunnerIdentity && state.runnerContainerInspectionCount === 2,
+      };
       return makeRunnerContainer(
         state.createArgs,
         id,
-        integrationProof,
+        proof,
         workspace,
-        options.extraRunnerNetwork,
+        currentRunnerStarted,
+        inspectOptions,
         options.runnerTmpfsValue,
       );
     },
     inspectRunnerByName() {
       if (!options.createError || !options.partialCreate || !state.createArgs) return undefined;
+      const networkId = argumentAfter(state.createArgs, "--network");
+      const proof = networkId === integrationProof.networkId ? integrationProof : rehearsalProof;
       return makeRunnerContainer(
         state.createArgs,
         runnerContainerId,
-        integrationProof,
+        proof,
         workspace,
         false,
+        options,
         options.runnerTmpfsValue,
       );
     },
     inspectNetwork(networkId): DockerNetworkInspection {
       state.runnerNetworkInspected = true;
       const proof = networkId === integrationProof.networkId ? integrationProof : rehearsalProof;
+      if (state.runnerRemoved) {
+        options.events?.push(`network:cleanup:${proof.runId}`);
+      } else if (currentRunnerStarted) {
+        state.runtimeNetworkInspected = true;
+        options.events?.push(`network:runtime:${proof.runId}`);
+      } else {
+        options.events?.push(`network:created:${proof.runId}`);
+      }
+      const containers: NonNullable<DockerNetworkInspection["Containers"]> = {};
+      if (options.missingDatabaseEndpoint) {
+        containers[proof.containerId] = {};
+      } else {
+        containers[proof.containerId] = {
+          EndpointID: "e".repeat(64),
+          IPv4Address: `${proof.containerAddresses[0]}/16`,
+        };
+      }
+      if (!state.runnerRemoved && currentRunnerStarted && !options.runnerExitsBeforeAuthorization) {
+        if (!options.missingRunnerNetworkMember) {
+          containers[runnerContainerId] = {
+            EndpointID: "f".repeat(64),
+            IPv4Address: "172.30.0.3/16",
+          };
+        }
+        if (
+          options.extraRuntimeNetworkMember ||
+          options.extraNetworkAfterWorkload && state.workloadExecuted
+        ) {
+          containers["e".repeat(64)] = {};
+        }
+      } else if (!state.runnerRemoved && options.extraCreatedNetworkMember) {
+        containers["e".repeat(64)] = {};
+      }
       return {
-        Id: networkId,
-        Name: proof.networkName,
+        Id: currentRunnerStarted && options.wrongRuntimeNetworkId ? "wrong-network" : networkId,
+        Name: currentRunnerStarted && options.wrongRuntimeNetworkName
+          ? "wrong-network-name"
+          : proof.networkName,
         Created: "2026-12-12T23:53:13.899190544Z",
         Driver: "bridge",
         Internal: true,
-        Containers: {
-          [proof.containerId]: {},
-          [runnerContainerId]: {},
-        },
+        Containers: containers,
       };
     },
     assertVolumeExclusive() {},
@@ -851,6 +960,50 @@ test("source staging excludes credential files and private configuration directo
   } finally {
     rmSync(parent, { recursive: true, force: true });
   }
+});
+
+test("real runner workspace has an empty dependency mount point and preserves repository dependencies", () => {
+  const repositoryDependencies = resolvePostgresRunnerDependenciesRoot(projectRoot);
+  const repositoryDependencyStatBefore = lstatSync(repositoryDependencies);
+  const repositoryDependencyEntriesBefore = readdirSync(repositoryDependencies).sort();
+  const workspace = createPostgresRunnerWorkspace();
+  const sourceRoot = workspace.sourceRoot;
+  const stagedRoot = realpathSync(sourceRoot);
+  const stagedDependenciesMount = join(stagedRoot, "node_modules");
+
+  try {
+    const stagedDependenciesStat = lstatSync(stagedDependenciesMount);
+    assert.equal(stagedDependenciesStat.isSymbolicLink(), false);
+    assert.equal(stagedDependenciesStat.isDirectory(), true);
+    assert.deepEqual(readdirSync(stagedDependenciesMount), []);
+    assert.equal(isPathWithinDirectory(stagedRoot, realpathSync(stagedDependenciesMount)), true);
+    assert.equal(workspace.dependenciesRoot, repositoryDependencies);
+    assert.equal(isPathWithinDirectory(stagedRoot, workspace.dependenciesRoot), false);
+    assert.equal(existsSync(join(stagedRoot, "node_modules", "tsx")), false);
+    assert.equal(existsSync(join(stagedRoot, "server", "postgres-test-runner.ts")), true);
+  } finally {
+    workspace.cleanup();
+  }
+
+  const repositoryDependencyStatAfter = lstatSync(repositoryDependencies);
+  assert.equal(existsSync(sourceRoot), false);
+  assert.deepEqual(readdirSync(repositoryDependencies).sort(), repositoryDependencyEntriesBefore);
+  assert.deepEqual(
+    {
+      dev: repositoryDependencyStatAfter.dev,
+      ino: repositoryDependencyStatAfter.ino,
+      size: repositoryDependencyStatAfter.size,
+      mtimeMs: repositoryDependencyStatAfter.mtimeMs,
+      ctimeMs: repositoryDependencyStatAfter.ctimeMs,
+    },
+    {
+      dev: repositoryDependencyStatBefore.dev,
+      ino: repositoryDependencyStatBefore.ino,
+      size: repositoryDependencyStatBefore.size,
+      mtimeMs: repositoryDependencyStatBefore.mtimeMs,
+      ctimeMs: repositoryDependencyStatBefore.ctimeMs,
+    },
+  );
 });
 
 test("source staging rejects symlinks to sensitive files and private directories", () => {
@@ -989,6 +1142,26 @@ test("runner create args use the pinned image and isolated read-only configurati
     assert.ok(args.includes("ALL"));
     assert.ok(args.includes("--security-opt"));
     assert.ok(args.includes("no-new-privileges:true"));
+    const imageIndex = args.indexOf(APPROVED_POSTGRES_RUNNER_IMAGE);
+    assert.deepEqual(args.slice(imageIndex + 1), POSTGRES_RUNNER_HOLD_COMMAND);
+    const workloadArgs = buildPostgresRunnerWorkloadExecArguments(runnerContainerId, "preflight");
+    assert.deepEqual(workloadArgs, [
+      "exec",
+      "--user",
+      "1000:1000",
+      "--workdir",
+      "/workspace",
+      runnerContainerId,
+      "node",
+      "/workspace/node_modules/tsx/dist/cli.mjs",
+      "/workspace/server/postgres-test-runner.ts",
+      "preflight",
+    ]);
+    assert.equal(JSON.stringify(workloadArgs).includes(integration.target.connectionString), false);
+    assert.throws(
+      () => buildPostgresRunnerWorkloadExecArguments("short-id", "preflight"),
+      /full verified container ID/,
+    );
   } finally {
     workspace.workspace.cleanup();
   }
@@ -1010,6 +1183,8 @@ test("host runner uses one internal network and removes its secret file after su
     assert.equal(result.exitCode, 0);
     assert.equal(fake.createAttempted, true);
     assert.equal(fake.runnerNetworkInspected, true);
+    assert.equal(fake.runtimeNetworkInspected, true);
+    assert.equal(fake.workloadExecuted, true);
     assert.equal(fake.secretExistedDuringCreate, true);
     assert.equal(fake.secretModeDuringCreate, 0o400);
     assert.ok(fake.secretContentsDuringCreate?.includes(integration.target.connectionString));
@@ -1066,7 +1241,7 @@ test("runner /tmp tmpfs requires the exact 1777 option set", async () => {
       } else {
         await assert.rejects(
           run,
-          /does not meet the isolated, read-only execution requirements/,
+          /created-state configuration verification failed/,
           `tmpfs options ${value} should be rejected`,
         );
       }
@@ -1090,11 +1265,156 @@ test("host runner rejects unexpected network attachment and still cleans resourc
       workspace.workspace,
       true,
       fake.adapter,
-    ), /only to its expected internal network/);
+    ), /created-state configuration has an unexpected network attachment/);
     assert.equal(fake.runnerRemoved, true);
     assert.equal(existsSync(fake.secretFile!), false);
   } finally {
     workspace.workspace.cleanup();
+  }
+});
+
+test("workload authorization follows inert startup and complete runtime attestation", async () => {
+  const workspace = createWorkspace();
+  const events: string[] = [];
+  const fake = makeFakeAdapter(workspace.workspace, { events });
+  try {
+    const result = await runPostgresTestRunner(
+      integration.target,
+      integrationProof,
+      "integration",
+      "preflight",
+      workspace.workspace,
+      true,
+      fake.adapter,
+    );
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(events.filter((event) =>
+      ["network:created", "start", "network:runtime", "workload", "remove"].some((part) =>
+        event.startsWith(part)
+      )
+    ), [
+      `network:created:${integrationRunId}`,
+      "start",
+      `network:runtime:${integrationRunId}`,
+      "workload",
+      `network:runtime:${integrationRunId}`,
+      "remove",
+    ]);
+    assert.deepEqual(fake.workloadArgs, buildPostgresRunnerWorkloadExecArguments(
+      runnerContainerId,
+      "preflight",
+    ));
+    assert.equal(JSON.stringify(fake.workloadArgs).includes(integration.target.connectionString), false);
+  } finally {
+    workspace.workspace.cleanup();
+  }
+});
+
+test("runtime attestation failures prevent workload execution and clean the runner secret", async () => {
+  const cases: Array<{
+    options: FakeAdapterOptions;
+    message: RegExp;
+    started: boolean;
+    workloadExecuted?: boolean;
+  }> = [
+    {
+      options: { extraCreatedNetworkMember: true },
+      message: /created-state network membership verification failed/,
+      started: false,
+    },
+    {
+      options: { unauthorizedStartupCommand: true },
+      message: /created-state configuration verification failed/,
+      started: false,
+    },
+    {
+      options: { runtimeStartupCommandMismatch: true },
+      message: /inert startup command changed before authorization/,
+      started: true,
+    },
+    {
+      options: { unexpectedGroupAdd: true },
+      message: /created-state configuration verification failed/,
+      started: false,
+    },
+    {
+      options: { extraRuntimeNetworkMember: true },
+      message: /runtime network membership verification failed/,
+      started: true,
+    },
+    {
+      options: { extraNetworkAfterWorkload: true },
+      message: /runtime network membership verification failed/,
+      started: true,
+      workloadExecuted: true,
+    },
+    {
+      options: { missingRunnerNetworkMember: true },
+      message: /runtime network membership verification failed/,
+      started: true,
+    },
+    {
+      options: { missingRunnerContainerEndpoint: true },
+      message: /runtime endpoint is missing/,
+      started: true,
+    },
+    {
+      options: { missingDatabaseEndpoint: true },
+      message: /database runtime endpoint is missing/,
+      started: true,
+    },
+    {
+      options: { wrongRuntimeNetworkId: true },
+      message: /runtime network identity mismatch/,
+      started: true,
+    },
+    {
+      options: { wrongRuntimeNetworkName: true },
+      message: /runtime network identity mismatch/,
+      started: true,
+    },
+    {
+      options: { wrongRunnerNetworkId: true },
+      message: /runtime network identity mismatch/,
+      started: true,
+    },
+    {
+      options: { wrongRunnerEndpoint: true },
+      message: /runtime endpoint is missing or mismatched/,
+      started: true,
+    },
+    {
+      options: { wrongRunnerIdentity: true },
+      message: /identity changed before runtime authorization/,
+      started: true,
+    },
+    {
+      options: { runnerExitsBeforeAuthorization: true },
+      message: /exited before runtime authorization/,
+      started: true,
+    },
+  ];
+
+  for (const { options, message, started, workloadExecuted } of cases) {
+    const workspace = createWorkspace();
+    const fake = makeFakeAdapter(workspace.workspace, options);
+    try {
+      await assert.rejects(runPostgresTestRunner(
+        integration.target,
+        integrationProof,
+        "integration",
+        "integration-migrate",
+        workspace.workspace,
+        true,
+        fake.adapter,
+      ), message);
+      assert.equal(fake.startAttempted, started);
+      assert.equal(fake.workloadExecuted, workloadExecuted ?? false);
+      assert.equal(fake.runnerRemoved, true);
+      assert.equal(existsSync(fake.secretFile!), false);
+    } finally {
+      workspace.workspace.cleanup();
+    }
   }
 });
 
@@ -1174,6 +1494,42 @@ test("integration and rehearsal preflights finish before migration and failures 
   }
 });
 
+test("integration and rehearsal runners attest and execute on separate networks", async () => {
+  const workspace = createWorkspace();
+  const events: string[] = [];
+  const fake = makeFakeAdapter(workspace.workspace, { events });
+  try {
+    for (const [target, proof, kind] of [
+      [integration.target, integrationProof, "integration"],
+      [rehearsal.target, rehearsalProof, "rehearsal"],
+    ] as const) {
+      const result = await runPostgresTestRunner(
+        target,
+        proof,
+        kind,
+        "preflight",
+        workspace.workspace,
+        true,
+        fake.adapter,
+      );
+      assert.equal(result.exitCode, 0);
+    }
+
+    assert.deepEqual(events.filter((event) => event.startsWith("network:")), [
+      `network:created:${integrationRunId}`,
+      `network:runtime:${integrationRunId}`,
+      `network:runtime:${integrationRunId}`,
+      `network:cleanup:${integrationRunId}`,
+      `network:created:${rehearsalRunId}`,
+      `network:runtime:${rehearsalRunId}`,
+      `network:runtime:${rehearsalRunId}`,
+      `network:cleanup:${rehearsalRunId}`,
+    ]);
+  } finally {
+    workspace.workspace.cleanup();
+  }
+});
+
 test("runner operation failures remove the runner and clear the secret file", async () => {
   const workspace = createWorkspace();
   const timeoutError = Object.assign(new Error("timed out"), { code: "ETIMEDOUT" });
@@ -1194,29 +1550,61 @@ test("runner operation failures remove the runner and clear the secret file", as
       workspace.workspace,
       true,
       fake.adapter,
-    ), /failed to start or exceeded its/);
+    ), /startup failed or exceeded its bounded startup time/);
     assert.equal(fake.runnerRemoved, true);
     assert.equal(existsSync(fake.secretFile!), false);
   } finally {
     workspace.workspace.cleanup();
   }
 
-  const waitWorkspace = createWorkspace();
-  const waitFailure = makeFakeAdapter(waitWorkspace.workspace, { waitError: true });
+  const workloadWorkspace = createWorkspace();
+  const workloadTimeout = makeFakeAdapter(workloadWorkspace.workspace, {
+    workloadResult: {
+      status: null,
+      stdout: "",
+      stderr: "",
+      error: timeoutError,
+    },
+  });
   try {
     await assert.rejects(runPostgresTestRunner(
       integration.target,
       integrationProof,
       "integration",
       "preflight",
-      waitWorkspace.workspace,
+      workloadWorkspace.workspace,
       true,
-      waitFailure.adapter,
-    ), /Docker operation failed/);
-    assert.equal(waitFailure.runnerRemoved, true);
-    assert.equal(existsSync(waitFailure.secretFile!), false);
+      workloadTimeout.adapter,
+    ), /workload execution failed or exceeded its/);
+    assert.equal(workloadTimeout.workloadExecuted, true);
+    assert.equal(workloadTimeout.runnerRemoved, true);
+    assert.equal(existsSync(workloadTimeout.secretFile!), false);
   } finally {
-    waitWorkspace.workspace.cleanup();
+    workloadWorkspace.workspace.cleanup();
+  }
+});
+
+test("runner propagates a nonzero workload exit status after cleanup", async () => {
+  const workspace = createWorkspace();
+  const fake = makeFakeAdapter(workspace.workspace, {
+    workloadResult: { status: 17, stdout: "", stderr: "" },
+  });
+  try {
+    const result = await runPostgresTestRunner(
+      integration.target,
+      integrationProof,
+      "integration",
+      "integration-migrate",
+      workspace.workspace,
+      true,
+      fake.adapter,
+    );
+    assert.equal(result.exitCode, 17);
+    assert.equal(fake.workloadExecuted, true);
+    assert.equal(fake.runnerRemoved, true);
+    assert.equal(existsSync(fake.secretFile!), false);
+  } finally {
+    workspace.workspace.cleanup();
   }
 });
 

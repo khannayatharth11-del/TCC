@@ -54,6 +54,8 @@ export interface DockerContainerInspection {
   Id: string;
   Name?: string;
   Image: string;
+  Path?: string;
+  Args?: string[];
   Created: string;
   RestartCount: number;
   State: {
@@ -160,12 +162,18 @@ export interface DockerNetworkInspection {
   Scope?: string;
   Internal: boolean;
   Labels?: Record<string, string> | null;
-  Containers: Record<string, unknown> | null;
+  Containers: Record<string, {
+    EndpointID?: string;
+    IPv4Address?: string;
+    IPv6Address?: string;
+  }> | null;
 }
 
 export interface DisposablePostgresRunnerExpectation {
   containerId: string;
+  runnerName: string;
   databaseContainerId: string;
+  databaseAddresses: string[];
   networkId: string;
   networkName: string;
   sourceRoot: string;
@@ -180,6 +188,13 @@ export type PostgresRunnerOperation =
   | "integration-migrate"
   | "integration-tests"
   | "migration-rehearsal";
+
+export const POSTGRES_RUNNER_HOLD_TIMEOUT_MS = 22 * 60 * 1000;
+export const POSTGRES_RUNNER_HOLD_COMMAND = [
+  "node",
+  "-e",
+  `setTimeout(() => {}, ${POSTGRES_RUNNER_HOLD_TIMEOUT_MS})`,
+];
 
 export interface DockerVolumeInspection {
   Name: string;
@@ -725,6 +740,7 @@ export function hasNoPublishedDockerPorts(container: DockerContainerInspection):
 export function assertPostgresRunnerNetwork(
   network: DockerNetworkInspection,
   expectedNetworkId: string,
+  expectedNetworkName: string,
   databaseContainerId: string,
   runnerContainerId: string,
 ): void {
@@ -732,12 +748,64 @@ export function assertPostgresRunnerNetwork(
   const expectedIds = [databaseContainerId.toLowerCase(), runnerContainerId.toLowerCase()].sort();
   if (
     network.Id !== expectedNetworkId ||
+    network.Name !== expectedNetworkName ||
     network.Driver !== "bridge" ||
-    !network.Internal ||
+    !network.Internal
+  ) {
+    throw new Error("PostgreSQL runner runtime network identity mismatch");
+  }
+  if (
     attachedIds.length !== 2 ||
     attachedIds.some((id, index) => id !== expectedIds[index])
   ) {
-    throw new Error("PostgreSQL runner network must contain only the attested database and current runner");
+    throw new Error("PostgreSQL runner runtime network membership verification failed");
+  }
+}
+
+export function assertPostgresRunnerCreatedNetwork(
+  network: DockerNetworkInspection,
+  expectedNetworkId: string,
+  expectedNetworkName: string,
+  databaseContainerId: string,
+): void {
+  if (
+    network.Id !== expectedNetworkId ||
+    network.Name !== expectedNetworkName ||
+    network.Driver !== "bridge" ||
+    !network.Internal
+  ) {
+    throw new Error("PostgreSQL runner created-state network identity mismatch");
+  }
+  const attachedIds = Object.keys(network.Containers ?? {}).map((id) => id.toLowerCase());
+  if (
+    attachedIds.length !== 1 ||
+    attachedIds[0] !== databaseContainerId.toLowerCase()
+  ) {
+    throw new Error("PostgreSQL runner created-state network membership verification failed");
+  }
+}
+
+export function assertPostgresRunnerCreatedNetworkAttachments(
+  networks: DockerContainerInspection["NetworkSettings"]["Networks"],
+  expectedNetworkId: string,
+  expectedNetworkName: string,
+): void {
+  const attachedNetworks = Object.entries(networks ?? {});
+  const expectedAttachment = attachedNetworks[0]?.[1];
+  if (
+    attachedNetworks.length > 1 ||
+    (attachedNetworks.length === 1 &&
+      (
+        attachedNetworks[0]?.[0] !== expectedNetworkName ||
+        (expectedAttachment?.NetworkID !== "" &&
+          expectedAttachment?.NetworkID !== expectedNetworkId) ||
+        Boolean(expectedAttachment?.EndpointID) ||
+        Boolean(expectedAttachment?.IPAddress) ||
+        Boolean(expectedAttachment?.IPv6Address) ||
+        Boolean(expectedAttachment?.GlobalIPv6Address)
+      ))
+  ) {
+    throw new Error("PostgreSQL runner created-state configuration has an unexpected network attachment");
   }
 }
 
@@ -746,12 +814,100 @@ export function assertPostgresRunnerNetworkAttachments(
   expectedNetworkId: string,
 ): void {
   const attachedNetworks = Object.values(networks ?? {});
+  if (attachedNetworks.length !== 1) {
+    throw new Error("Unexpected additional or missing PostgreSQL runner runtime endpoint");
+  }
+  if (attachedNetworks[0]?.NetworkID !== expectedNetworkId) {
+    throw new Error("PostgreSQL runner runtime network identity mismatch");
+  }
   if (
-    attachedNetworks.length !== 1 ||
-    attachedNetworks[0]?.NetworkID !== expectedNetworkId ||
-    Boolean(attachedNetworks[0]?.IPv6Address)
+    Boolean(attachedNetworks[0]?.IPv6Address) ||
+    Boolean(attachedNetworks[0]?.GlobalIPv6Address)
   ) {
-    throw new Error("PostgreSQL runner must be attached only to its expected internal network");
+    throw new Error("Unexpected IPv6 PostgreSQL runner runtime endpoint");
+  }
+}
+
+export function assertPostgresRunnerRuntimeState(
+  container: DockerContainerInspection,
+  expectedContainerId: string,
+): void {
+  if (container.Id.toLowerCase() !== expectedContainerId.toLowerCase()) {
+    throw new Error("PostgreSQL runner identity changed before runtime authorization");
+  }
+  if (container.State.Running !== true || container.State.Status !== "running") {
+    throw new Error("PostgreSQL runner exited before runtime authorization");
+  }
+  if (
+    container.Path !== "docker-entrypoint.sh" ||
+    !hasExactArguments(container.Args ?? null, POSTGRES_RUNNER_HOLD_COMMAND)
+  ) {
+    throw new Error("PostgreSQL runner inert startup command changed before authorization");
+  }
+}
+
+export function assertPostgresRunnerCreatedState(
+  container: DockerContainerInspection,
+  expectedContainerId: string,
+): void {
+  if (
+    container.Id.toLowerCase() !== expectedContainerId.toLowerCase() ||
+    container.State.Running !== false ||
+    container.State.Status !== "created"
+  ) {
+    throw new Error("PostgreSQL runner created-state identity or status verification failed");
+  }
+}
+
+export function assertPostgresRunnerRuntimeEndpoint(
+  container: DockerContainerInspection,
+  network: DockerNetworkInspection,
+  expectedNetworkId: string,
+  expectedNetworkName: string,
+  databaseContainerId: string,
+  runnerContainerId: string,
+  databaseAddresses: string[],
+): void {
+  const attachments = Object.entries(container.NetworkSettings.Networks ?? {});
+  if (attachments.length > 1) {
+    throw new Error("Unexpected additional PostgreSQL runner runtime endpoint");
+  }
+  const [networkName, attachment] = attachments[0] ?? [];
+  if (!attachment) {
+    throw new Error("Expected PostgreSQL runner runtime endpoint is missing");
+  }
+  assertPostgresRunnerNetworkAttachments(container.NetworkSettings.Networks, expectedNetworkId);
+  if (networkName !== expectedNetworkName || attachment.NetworkID !== expectedNetworkId) {
+    throw new Error("PostgreSQL runner runtime network identity mismatch");
+  }
+  if (
+    !/^[a-f0-9]{64}$/i.test(attachment.EndpointID ?? "") ||
+    !isIPv4(attachment.IPAddress)
+  ) {
+    throw new Error("Expected PostgreSQL runner runtime endpoint is missing or incomplete");
+  }
+
+  const networkEndpoints = network.Containers ?? {};
+  const databaseEndpoint = networkEndpoints[databaseContainerId];
+  const runnerEndpoint = networkEndpoints[runnerContainerId];
+  const databaseAddress = databaseEndpoint?.IPv4Address?.split("/")[0];
+  const runnerAddress = runnerEndpoint?.IPv4Address?.split("/")[0];
+  if (
+    !databaseEndpoint ||
+    !databaseAddress ||
+    !isIPv4(databaseAddress) ||
+    !databaseAddresses.includes(databaseAddress)
+  ) {
+    throw new Error("Attested PostgreSQL database runtime endpoint is missing or mismatched");
+  }
+  if (
+    !runnerEndpoint ||
+    !runnerAddress ||
+    !isIPv4(runnerAddress) ||
+    runnerEndpoint.EndpointID !== attachment.EndpointID ||
+    runnerAddress !== attachment.IPAddress
+  ) {
+    throw new Error("Expected PostgreSQL runner runtime endpoint is missing or mismatched");
   }
 }
 
@@ -886,8 +1042,8 @@ export function assertApprovedPostgresRunnerImage(image: DockerImageInspection):
 export function assertDisposablePostgresRunner(
   container: DockerContainerInspection,
   image: DockerImageInspection,
-  network: DockerNetworkInspection,
   expected: DisposablePostgresRunnerExpectation,
+  stage: "created" | "runtime" = "created",
 ): void {
   const canonicalRunnerImage = APPROVED_POSTGRES_RUNNER_IMAGE;
   const env = container.Config.Env ?? [];
@@ -913,15 +1069,7 @@ export function assertDisposablePostgresRunner(
   const validTmpfsOptions = tmpfsParts.length === expectedTmpfsParts.length &&
     new Set(tmpfsParts).size === expectedTmpfsParts.length &&
     expectedTmpfsParts.every((option) => tmpfsParts.includes(option));
-  const attachedNetworks = Object.entries(container.NetworkSettings.Networks ?? {});
-  const attachedNetworkIds = new Set(attachedNetworks.map(([, value]) => value.NetworkID));
   const runnerLabels = container.Config.Labels;
-  const expectedRunnerCommand = [
-    "node",
-    "/workspace/node_modules/tsx/dist/cli.mjs",
-    "/workspace/scripts/postgres-test-runner.ts",
-    expected.operation,
-  ];
 
   assertPostgresRunnerHasNoDockerAccess(
     Object.fromEntries(env.map((entry) => {
@@ -932,16 +1080,6 @@ export function assertDisposablePostgresRunner(
     })),
     mountedTargets,
     false,
-  );
-  assertPostgresRunnerNetwork(
-    network,
-    expected.networkId,
-    expected.databaseContainerId,
-    expected.containerId,
-  );
-  assertPostgresRunnerNetworkAttachments(
-    container.NetworkSettings.Networks,
-    expected.networkId,
   );
   assertPostgresRunnerPrivilegeBoundary(container.HostConfig);
   assertPostgresRunnerDeviceIsolation(container.HostConfig);
@@ -1008,13 +1146,15 @@ export function assertDisposablePostgresRunner(
     Array.from(imageEnvironment.entries()).every(([name, value]) => actualEnvironment.get(name) === value);
   if (
     container.Id.toLowerCase() !== expected.containerId.toLowerCase() ||
+    container.Name !== `/${expected.runnerName}` ||
     container.Config.Image !== canonicalRunnerImage ||
     !/^sha256:[a-f0-9]{64}$/.test(container.Image) ||
     image.Id !== container.Image ||
     !hasExactArguments(container.Config.Entrypoint, ["docker-entrypoint.sh"]) ||
-    !hasExactArguments(container.Config.Cmd, expectedRunnerCommand) ||
+    !hasExactArguments(container.Config.Cmd, POSTGRES_RUNNER_HOLD_COMMAND) ||
     container.Config.User !== "1000:1000" ||
     container.Config.WorkingDir !== "/workspace" ||
+    (container.HostConfig.GroupAdd?.length ?? 0) !== 0 ||
     !safeEnv ||
     hostMounts.length !== 3 ||
     !validSourceMount ||
@@ -1039,14 +1179,14 @@ export function assertDisposablePostgresRunner(
     !hasNoPublishedDockerPorts(container) ||
     (container.HostConfig.NetworkMode !== expected.networkName &&
       container.HostConfig.NetworkMode !== expected.networkId) ||
-    network.Name !== expected.networkName ||
-    attachedNetworkIds.size !== 1 ||
     runnerLabels?.["com.cyberconnect.postgres-runner"] !== "true" ||
     runnerLabels?.["com.cyberconnect.postgres-runner.run-id"] !== expected.runId ||
     runnerLabels?.["com.cyberconnect.postgres-runner.operation"] !== expected.operation ||
     runnerLabels?.["com.cyberconnect.postgres-runner.managed-by"] !== "cyberconnect-test-orchestrator"
   ) {
-    throw new Error("PostgreSQL test runner does not meet the isolated, read-only execution requirements");
+    throw new Error(
+      `PostgreSQL runner ${stage}-state configuration verification failed`,
+    );
   }
 }
 

@@ -15,8 +15,16 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   APPROVED_POSTGRES_RUNNER_IMAGE,
+  POSTGRES_RUNNER_HOLD_COMMAND,
+  POSTGRES_RUNNER_HOLD_TIMEOUT_MS,
   assertApprovedPostgresRunnerImage,
   assertDisposablePostgresRunner,
+  assertPostgresRunnerCreatedNetwork,
+  assertPostgresRunnerCreatedNetworkAttachments,
+  assertPostgresRunnerCreatedState,
+  assertPostgresRunnerNetwork,
+  assertPostgresRunnerRuntimeEndpoint,
+  assertPostgresRunnerRuntimeState,
   assertLocalDockerEndpoint,
   assertPostgresContainerProofUnchanged,
   assertPostgresNetworkContainsOnlyDatabase,
@@ -324,6 +332,18 @@ export function createPostgresRunnerWorkspace(): DisposablePostgresRunnerWorkspa
   const sourceRoot = join(workspaceParent, "workspace");
   try {
     stagePostgresRunnerSource(repositoryRoot, sourceRoot);
+    const stagedWorkspaceRoot = realpathSync(sourceRoot);
+    const dependencyMountPoint = join(stagedWorkspaceRoot, "node_modules");
+    mkdirSync(dependencyMountPoint, { recursive: false, mode: 0o755 });
+    const dependencyMountStat = lstatSync(dependencyMountPoint);
+    if (
+      dependencyMountStat.isSymbolicLink() ||
+      !dependencyMountStat.isDirectory() ||
+      readdirSync(dependencyMountPoint).length !== 0 ||
+      !isPathWithinDirectory(stagedWorkspaceRoot, realpathSync(dependencyMountPoint))
+    ) {
+      throw new Error("PostgreSQL runner dependency mount point is not an empty in-workspace directory");
+    }
     return {
       sourceRoot,
       dependenciesRoot,
@@ -573,6 +593,10 @@ export interface RunnerCreateArguments {
 }
 
 export function buildPostgresRunnerCreateArguments(input: RunnerCreateArguments): string[] {
+  assertPostgresRunnerOperation(input.operation);
+  if (POSTGRES_RUNNER_HOLD_TIMEOUT_MS <= runnerTimeouts[input.operation] + 30_000) {
+    throw new Error("PostgreSQL runner inert lifetime must exceed its authorized workload timeout");
+  }
   const labelPrefix = "com.cyberconnect.postgres-runner";
   const args = [
     "create",
@@ -619,12 +643,42 @@ export function buildPostgresRunnerCreateArguments(input: RunnerCreateArguments)
   for (const key of Object.keys(input.environment)) args.push("--env", key);
   args.push(
     APPROVED_POSTGRES_RUNNER_IMAGE,
-    "node",
-    "/workspace/node_modules/tsx/dist/cli.mjs",
-    "/workspace/scripts/postgres-test-runner.ts",
-    input.operation,
+    ...POSTGRES_RUNNER_HOLD_COMMAND,
   );
   return args;
+}
+
+function assertPostgresRunnerOperation(value: string): asserts value is PostgresRunnerOperation {
+  if (![
+    "preflight",
+    "integration-migrate",
+    "integration-tests",
+    "migration-rehearsal",
+  ].includes(value)) {
+    throw new Error("PostgreSQL runner operation is not authorized");
+  }
+}
+
+export function buildPostgresRunnerWorkloadExecArguments(
+  containerId: string,
+  operation: PostgresRunnerOperation,
+): string[] {
+  assertPostgresRunnerOperation(operation);
+  if (!/^[a-f0-9]{64}$/i.test(containerId)) {
+    throw new Error("PostgreSQL runner workload requires a full verified container ID");
+  }
+  return [
+    "exec",
+    "--user",
+    "1000:1000",
+    "--workdir",
+    "/workspace",
+    containerId.toLowerCase(),
+    "node",
+    "/workspace/node_modules/tsx/dist/cli.mjs",
+    "/workspace/server/postgres-test-runner.ts",
+    operation,
+  ];
 }
 
 function sameProof(
@@ -722,9 +776,11 @@ export async function runPostgresTestRunner(
 
       const container = adapter.inspectRunnerContainer(runnerId);
       const network = adapter.inspectNetwork(currentProof.networkId);
-      assertDisposablePostgresRunner(container, runnerImage, network, {
+      const expected = {
         containerId: runnerId,
+        runnerName,
         databaseContainerId: currentProof.containerId,
+        databaseAddresses: currentProof.containerAddresses,
         networkId: currentProof.networkId,
         networkName: currentProof.networkName,
         sourceRoot: workspace.sourceRoot,
@@ -732,25 +788,80 @@ export async function runPostgresTestRunner(
         secretFileSource,
         runId: currentProof.runId,
         operation,
-      });
+      } as const;
+      const attestRuntime = () => {
+        const runningContainer = adapter.inspectRunnerContainer(runnerId!);
+        assertPostgresRunnerRuntimeState(runningContainer, runnerId!);
+        assertDisposablePostgresRunner(runningContainer, runnerImage, expected, "runtime");
+        const runningNetwork = adapter.inspectNetwork(currentProof.networkId);
+        assertPostgresRunnerNetwork(
+          runningNetwork,
+          currentProof.networkId,
+          currentProof.networkName,
+          currentProof.containerId,
+          runnerId!,
+        );
+        assertPostgresRunnerRuntimeEndpoint(
+          runningContainer,
+          runningNetwork,
+          currentProof.networkId,
+          currentProof.networkName,
+          currentProof.containerId,
+          runnerId!,
+          currentProof.containerAddresses,
+        );
+      };
+      assertPostgresRunnerCreatedState(container, runnerId);
+      assertDisposablePostgresRunner(container, runnerImage, expected);
+      assertPostgresRunnerCreatedNetwork(
+        network,
+        currentProof.networkId,
+        currentProof.networkName,
+        currentProof.containerId,
+      );
+      assertPostgresRunnerCreatedNetworkAttachments(
+        container.NetworkSettings.Networks,
+        currentProof.networkId,
+        currentProof.networkName,
+      );
+      sameProof(
+        currentProof,
+        adapter.inspectTarget(target, currentProof.containerId, currentProof.runId),
+      );
 
-      const start = adapter.commands.spawn(["start", "--attach", "--interactive", runnerId], {
-        timeout: runnerTimeouts[operation],
+      const start = adapter.commands.spawn(["start", runnerId], {
+        timeout: 30_000,
         maxBuffer: 20 * 1024 * 1024,
         env: dockerEnvironment(),
       });
-      if (start.error || start.status === null) {
-        throw new Error(`PostgreSQL runner failed to start or exceeded its ${runnerTimeouts[operation]}ms time limit`);
+      if (start.error || start.status !== 0) {
+        throw new Error("PostgreSQL runner startup failed or exceeded its bounded startup time");
       }
-      const combinedOutput = `${start.stdout ?? ""}${start.stderr ?? ""}`;
+
+      attestRuntime();
+
+      const workload = adapter.commands.spawn(
+        buildPostgresRunnerWorkloadExecArguments(runnerId, operation),
+        {
+          timeout: runnerTimeouts[operation],
+          maxBuffer: 20 * 1024 * 1024,
+          env: dockerEnvironment(),
+        },
+      );
+      if (workload.error || workload.status === null) {
+        throw new Error(
+          `PostgreSQL runner workload execution failed or exceeded its ${runnerTimeouts[operation]}ms time limit`,
+        );
+      }
+      if (!Number.isInteger(workload.status) || workload.status < 0 || workload.status > 255) {
+        throw new Error("PostgreSQL runner workload returned an invalid exit status");
+      }
+      attestRuntime();
+      const combinedOutput = `${workload.stdout ?? ""}${workload.stderr ?? ""}`;
       stdout = redactPostgresSecrets(combinedOutput, [target]);
       if (stdout) process.stdout.write(stdout);
 
-      const exitStatus = dockerText(adapter.commands, ["wait", runnerId]).trim();
-      if (!/^\d{1,3}$/.test(exitStatus)) {
-        throw new Error("PostgreSQL runner returned an invalid exit status");
-      }
-      return { exitCode: Number(exitStatus), stdout };
+      return { exitCode: workload.status, stdout };
     },
     async () => {
       if (!runnerId && createAttempted) {

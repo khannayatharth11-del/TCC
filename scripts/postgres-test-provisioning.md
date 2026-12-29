@@ -381,8 +381,15 @@ network/alias/address, exclusive volume attachment, cluster system identifier,
 and unchanged container proof before each runner. Database queries and all
 application database work run inside a separate, short-lived test runner
 attached to exactly one target's internal network. A runner never joins both
-networks, and the runner is removed before the next operation. The network must
-contain only the attested database and that one runner while it runs.
+networks, and the runner is removed before the next operation. Before startup,
+the host validates the full created-state configuration while the network has
+only the attested database as an active endpoint. It starts the pinned runner
+with a fixed, bounded Node.js wait process that does not read the mounted secret,
+load application code, or connect to PostgreSQL. The host then verifies the
+running process, exact two-member network, and matching runner endpoint identity
+before issuing a fixed `docker exec` command for the authorized operation. The
+network must contain only the attested database and that one runner while the
+runner is active.
 
 The required runner is the official Node 24 image pinned to this
 `linux/amd64` digest:

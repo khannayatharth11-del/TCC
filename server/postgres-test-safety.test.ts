@@ -22,9 +22,15 @@ import {
   assertPostgresRunnerHasNoDockerAccess,
   assertPostgresRunnerDeviceIsolation,
   assertPostgresRunnerNetworkAttachments,
+  assertPostgresRunnerCreatedNetwork,
+  assertPostgresRunnerCreatedNetworkAttachments,
+  assertPostgresRunnerCreatedState,
   assertPostgresRunnerNamespaceIsolation,
   assertPostgresRunnerPrivilegeBoundary,
   assertPostgresRunnerNetwork,
+  assertPostgresRunnerRuntimeEndpoint,
+  assertPostgresRunnerRuntimeState,
+  POSTGRES_RUNNER_HOLD_COMMAND,
   assertApprovedPostgresRunnerImage,
   parseDisposablePostgresTarget,
   parsePostgresClusterIdentity,
@@ -1036,39 +1042,204 @@ test("runner network attestation permits exactly one expected internal network",
     },
   };
   assert.doesNotThrow(() =>
-    assertPostgresRunnerNetwork(safeNetwork, "network-id", containerId, otherContainerId),
+    assertPostgresRunnerNetwork(
+      safeNetwork,
+      "network-id",
+      "cyberconnect-test",
+      containerId,
+      otherContainerId,
+    ),
   );
   assert.throws(
     () => assertPostgresRunnerNetwork({
       ...safeNetwork,
       Internal: false,
-    }, "network-id", containerId, otherContainerId),
-    /only the attested database and current runner/,
+    }, "network-id", "cyberconnect-test", containerId, otherContainerId),
+    /network identity mismatch/,
   );
   assert.throws(
     () => assertPostgresRunnerNetwork({
       ...safeNetwork,
       Containers: { ...safeNetwork.Containers, ["e".repeat(64)]: {} },
-    }, "network-id", containerId, otherContainerId),
-    /only the attested database and current runner/,
+    }, "network-id", "cyberconnect-test", containerId, otherContainerId),
+    /membership verification failed/,
   );
   assert.doesNotThrow(() => assertPostgresRunnerNetworkAttachments(
-    { database: { NetworkID: "network-id" } },
+    { database: { NetworkID: "network-id", IPAddress: "172.30.0.3" } },
     "network-id",
   ));
   for (const attachedNetworks of [
     {
-      database: { NetworkID: "network-id" },
-      unexpected: { NetworkID: "external-network" },
+      database: { NetworkID: "network-id", IPAddress: "172.30.0.3" },
+      unexpected: { NetworkID: "external-network", IPAddress: "192.168.10.2" },
     },
-    { external: { NetworkID: "external-network" } },
-    { database: { NetworkID: "network-id", IPv6Address: "fd00::2/64" } },
+    { external: { NetworkID: "external-network", IPAddress: "192.168.10.2" } },
+    { database: { NetworkID: "network-id", IPAddress: "172.30.0.3", IPv6Address: "fd00::2/64" } },
   ]) {
     assert.throws(
       () => assertPostgresRunnerNetworkAttachments(attachedNetworks, "network-id"),
-      /only to its expected internal network/,
+      /additional or missing PostgreSQL runner runtime endpoint|runtime network identity mismatch|Unexpected IPv6 PostgreSQL runner runtime endpoint/,
     );
   }
+});
+
+test("created runner attestation requires database-only active membership and no unrelated configuration", () => {
+  const databaseOnlyNetwork = {
+    Id: "network-id",
+    Name: "cyberconnect-test",
+    Created: "2026-12-12T23:53:13.899190544Z",
+    Driver: "bridge",
+    Internal: true,
+    Containers: { [containerId]: {} },
+  };
+  assert.doesNotThrow(() => assertPostgresRunnerCreatedNetwork(
+    databaseOnlyNetwork,
+    "network-id",
+    "cyberconnect-test",
+    containerId,
+  ));
+  assert.doesNotThrow(() => assertPostgresRunnerCreatedNetworkAttachments(
+    null,
+    "network-id",
+    "cyberconnect-test",
+  ));
+  assert.doesNotThrow(() => assertPostgresRunnerCreatedNetworkAttachments(
+    { "cyberconnect-test": { NetworkID: "", IPAddress: "" } },
+    "network-id",
+    "cyberconnect-test",
+  ));
+  assert.throws(() => assertPostgresRunnerCreatedNetwork(
+    { ...databaseOnlyNetwork, Id: "wrong-network" },
+    "network-id",
+    "cyberconnect-test",
+    containerId,
+  ), /created-state network identity mismatch/);
+  assert.throws(() => assertPostgresRunnerCreatedNetwork(
+    {
+      ...databaseOnlyNetwork,
+      Containers: { ...databaseOnlyNetwork.Containers, [otherContainerId]: {} },
+    },
+    "network-id",
+    "cyberconnect-test",
+    containerId,
+  ), /created-state network membership verification failed/);
+  assert.throws(() => assertPostgresRunnerCreatedNetworkAttachments(
+    {
+      "cyberconnect-test": {
+        NetworkID: "network-id",
+        EndpointID: "f".repeat(64),
+        IPAddress: "",
+      },
+      unexpected: { NetworkID: "external-network", IPAddress: "192.168.10.2" },
+    },
+    "network-id",
+    "cyberconnect-test",
+  ), /unexpected network attachment/);
+
+  const createdRunner = safeContainerInspection();
+  createdRunner.Id = otherContainerId;
+  createdRunner.State = { Running: false, Status: "created" };
+  assert.doesNotThrow(() => assertPostgresRunnerCreatedState(createdRunner, otherContainerId));
+  assert.throws(
+    () => assertPostgresRunnerCreatedState(createdRunner, containerId),
+    /created-state identity or status/,
+  );
+});
+
+test("runtime attestation cross-checks the runner endpoint against the inspected network", () => {
+  const runnerEndpointId = "f".repeat(64);
+  const network = {
+    Id: "network-id",
+    Name: "cyberconnect-test",
+    Created: "2026-12-12T23:53:13.899190544Z",
+    Driver: "bridge",
+    Internal: true,
+    Containers: {
+      [containerId]: {
+        EndpointID: "e".repeat(64),
+        IPv4Address: "172.30.0.2/16",
+      },
+      [otherContainerId]: {
+        EndpointID: runnerEndpointId,
+        IPv4Address: "172.30.0.3/16",
+      },
+    },
+  };
+  const runner = safeContainerInspection();
+  runner.Id = otherContainerId;
+  runner.State = { Running: true, Status: "running" };
+  runner.Path = "docker-entrypoint.sh";
+  runner.Args = [...POSTGRES_RUNNER_HOLD_COMMAND];
+  runner.NetworkSettings.Networks = {
+    "cyberconnect-test": {
+      NetworkID: "network-id",
+      EndpointID: runnerEndpointId,
+      IPAddress: "172.30.0.3",
+    },
+  };
+
+  assert.doesNotThrow(() => assertPostgresRunnerRuntimeState(runner, otherContainerId));
+  assert.doesNotThrow(() => assertPostgresRunnerRuntimeEndpoint(
+    runner,
+    network,
+    "network-id",
+    "cyberconnect-test",
+    containerId,
+    otherContainerId,
+    ["172.30.0.2"],
+  ));
+  assert.throws(
+    () => assertPostgresRunnerRuntimeState(
+      { ...runner, State: { Running: false, Status: "exited" } },
+      otherContainerId,
+    ),
+    /exited before runtime authorization/,
+  );
+  assert.throws(
+    () => assertPostgresRunnerRuntimeEndpoint(
+      { ...runner, NetworkSettings: { ...runner.NetworkSettings, Networks: null } },
+      network,
+      "network-id",
+      "cyberconnect-test",
+      containerId,
+      otherContainerId,
+      ["172.30.0.2"],
+    ),
+    /runtime endpoint is missing/,
+  );
+  assert.throws(
+    () => assertPostgresRunnerRuntimeEndpoint(
+      {
+        ...runner,
+        NetworkSettings: {
+          ...runner.NetworkSettings,
+          Networks: {
+            ...runner.NetworkSettings.Networks,
+            unexpected: { NetworkID: "external-network", IPAddress: "192.168.10.2" },
+          },
+        },
+      },
+      network,
+      "network-id",
+      "cyberconnect-test",
+      containerId,
+      otherContainerId,
+      ["172.30.0.2"],
+    ),
+    /additional PostgreSQL runner runtime endpoint/,
+  );
+  assert.throws(
+    () => assertPostgresRunnerRuntimeEndpoint(
+      runner,
+      { ...network, Containers: { [otherContainerId]: network.Containers[otherContainerId]! } },
+      "network-id",
+      "cyberconnect-test",
+      containerId,
+      otherContainerId,
+      ["172.30.0.2"],
+    ),
+    /database runtime endpoint is missing/,
+  );
 });
 
 test("runner is denied Docker access and privileged capabilities", () => {
