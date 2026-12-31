@@ -458,6 +458,8 @@ export interface BootstrapTargetState {
   readonly secretDirectory?: string;
   readonly bootstrapSecretDirectory?: string;
   readonly applicationCredentialReference?: SecretStateReference;
+  readonly credentialLifecycleOriginAt?: string;
+  readonly credentialExpiry?: string;
   readonly compatibilityVerifiedAt?: string;
   readonly bootstrapCreatedAt?: string;
   readonly bootstrapStartedAt?: string;
@@ -497,6 +499,8 @@ export interface SecretStateTarget {
   readonly applicationPasswordReference: SecretStateReference;
   readonly bootstrapSqlReference: SecretStateReference;
   readonly applicationCredentialReference: SecretStateReference;
+  readonly credentialLifecycleOriginAt?: string;
+  readonly credentialExpiry?: string;
 }
 
 export interface SecretStateManifest {
@@ -513,6 +517,8 @@ export interface DatabaseInitializationPlan {
   readonly databaseName: string;
   readonly roleName: string;
   readonly password: string;
+  readonly credentialLifecycleOriginAt: string;
+  readonly credentialExpiry: string;
   readonly bootstrapPassword: string;
   readonly bootstrapSqlPath: string;
   readonly applicationCredentialPath: string;
@@ -522,6 +528,8 @@ export interface DatabaseInitializationVerification {
   readonly clusterIdentity: string;
   readonly databaseName: string | null;
   readonly roleName: string | null;
+  readonly expectedCredentialExpiry: string;
+  readonly credentialExpiry: string;
   readonly ownerName: string | null;
   readonly unexpectedDatabaseCount: number;
   readonly unexpectedRoleCount: number;
@@ -1069,6 +1077,7 @@ export function buildBootstrapSql(plan: DatabaseInitializationPlan): string {
   const roleLiteral = quoteSqlLiteral(plan.roleName);
   const databaseLiteral = quoteSqlLiteral(plan.databaseName);
   const password = quoteSqlLiteral(plan.password);
+  const credentialExpiry = quoteSqlLiteral(plan.credentialExpiry);
   return [
     "DO $database_preflight$",
     "BEGIN",
@@ -1080,7 +1089,7 @@ export function buildBootstrapSql(plan: DatabaseInitializationPlan): string {
     "END;",
     "$database_preflight$;",
     "SET password_encryption='scram-sha-256';",
-    `CREATE ROLE ${role} LOGIN PASSWORD ${password} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;`,
+    `CREATE ROLE ${role} LOGIN PASSWORD ${password} VALID UNTIL ${credentialExpiry} NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT;`,
     `CREATE DATABASE ${database} OWNER ${role};`,
     `REVOKE CONNECT ON DATABASE ${database} FROM PUBLIC;`,
     `GRANT CONNECT ON DATABASE ${database} TO ${role};`,
@@ -1103,19 +1112,22 @@ export function buildBootstrapSql(plan: DatabaseInitializationPlan): string {
 }
 
 export function buildDatabaseVerificationSql(
-  plan: Pick<DatabaseInitializationPlan, "databaseName" | "roleName">,
+  plan: Pick<DatabaseInitializationPlan, "databaseName" | "roleName" | "credentialExpiry">,
   otherTarget: Pick<DatabaseInitializationPlan, "databaseName" | "roleName">,
 ): string {
   const database = quoteSqlLiteral(plan.databaseName);
   const role = quoteSqlLiteral(plan.roleName);
   const otherDatabase = quoteSqlLiteral(otherTarget.databaseName);
   const otherRole = quoteSqlLiteral(otherTarget.roleName);
+  const expectedCredentialExpiry = quoteSqlLiteral(plan.credentialExpiry);
   const expectedDatabases = `'postgres', 'template0', 'template1', ${database}`;
   return [
     "SELECT json_build_object(",
     "'clusterIdentity', (SELECT system_identifier::text FROM pg_catalog.pg_control_system()),",
     `'databaseName', (SELECT d.datname FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
     `'roleName', (SELECT r.rolname FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
+    `'expectedCredentialExpiry', ${expectedCredentialExpiry},`,
+    `'credentialExpiry', (SELECT r.rolvaliduntil::text FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
     `'ownerName', (SELECT pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
     `'unexpectedDatabaseCount', (SELECT count(*)::int FROM pg_catalog.pg_database WHERE datname NOT IN (${expectedDatabases})),`,
     `'unexpectedRoleCount', (SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname NOT IN ('postgres', ${role}) AND rolname !~ '^pg_'),`,
@@ -1149,6 +1161,8 @@ export function parseDatabaseInitializationVerification(
     typeof parsed.clusterIdentity !== "string" ||
     (typeof parsed.databaseName !== "string" && parsed.databaseName !== null) ||
     (typeof parsed.roleName !== "string" && parsed.roleName !== null) ||
+    typeof parsed.expectedCredentialExpiry !== "string" ||
+    typeof parsed.credentialExpiry !== "string" ||
     (typeof parsed.ownerName !== "string" && parsed.ownerName !== null) ||
     !Number.isSafeInteger(parsed.unexpectedDatabaseCount) ||
     (parsed.unexpectedDatabaseCount as number) < 0 ||
@@ -1183,6 +1197,8 @@ export function parseDatabaseInitializationVerification(
     clusterIdentity: parsed.clusterIdentity,
     databaseName: parsed.databaseName,
     roleName: parsed.roleName,
+    expectedCredentialExpiry: parsed.expectedCredentialExpiry,
+    credentialExpiry: parsed.credentialExpiry,
     ownerName: parsed.ownerName,
     unexpectedDatabaseCount: parsed.unexpectedDatabaseCount as number,
     unexpectedRoleCount: parsed.unexpectedRoleCount as number,
@@ -1208,11 +1224,19 @@ export function parseDatabaseInitializationVerification(
 
 export function verifyDatabaseInitialization(
   verification: DatabaseInitializationVerification,
-  plan: Pick<DatabaseInitializationPlan, "databaseName" | "roleName">,
+  plan: Pick<DatabaseInitializationPlan, "databaseName" | "roleName"> & {
+    readonly credentialExpiry?: string;
+  },
 ): void {
+  if (!plan.credentialExpiry ||
+      Date.parse(verification.credentialExpiry) !== Date.parse(plan.credentialExpiry)) {
+    throw new Error("Database initialization verification failed: credential expiry");
+  }
   if (
     verification.databaseName !== plan.databaseName ||
     verification.roleName !== plan.roleName ||
+    !plan.credentialExpiry ||
+    Date.parse(verification.credentialExpiry) !== Date.parse(plan.credentialExpiry) ||
     verification.ownerName !== plan.roleName ||
     verification.unexpectedDatabaseCount !== 0 ||
     verification.unexpectedRoleCount !== 0 ||
@@ -1237,7 +1261,7 @@ export function verifyDatabaseInitialization(
 }
 
 function buildBootstrapContinuationDatabaseVerificationSql(
-  target: Pick<BootstrapTargetState, "databaseName" | "roleName">,
+  target: Pick<BootstrapTargetState, "databaseName" | "roleName" | "credentialExpiry">,
   otherTarget: Pick<BootstrapTargetState, "databaseName" | "roleName">,
   clusterIdentity: string,
 ): string {
@@ -1246,12 +1270,16 @@ function buildBootstrapContinuationDatabaseVerificationSql(
   const otherDatabase = quoteSqlLiteral(otherTarget.databaseName);
   const otherRole = quoteSqlLiteral(otherTarget.roleName);
   const identity = quoteSqlLiteral(clusterIdentity);
+  if (!target.credentialExpiry) throw new Error("Expected credential expiry is unavailable");
+  const expectedCredentialExpiry = quoteSqlLiteral(target.credentialExpiry);
   const expectedDatabases = `'postgres', 'template0', 'template1', ${database}`;
   return [
     "SELECT json_build_object(",
     `'clusterIdentity', ${identity},`,
     `'databaseName', (SELECT d.datname FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
     `'roleName', (SELECT r.rolname FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
+    `'expectedCredentialExpiry', ${expectedCredentialExpiry},`,
+    `'credentialExpiry', (SELECT r.rolvaliduntil::text FROM pg_catalog.pg_roles AS r WHERE r.rolname=${role}),`,
     `'ownerName', (SELECT pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database AS d WHERE d.datname=${database}),`,
     `'unexpectedDatabaseCount', (SELECT count(*)::int FROM pg_catalog.pg_database WHERE datname NOT IN (${expectedDatabases})),`,
     `'unexpectedRoleCount', (SELECT count(*)::int FROM pg_catalog.pg_roles WHERE rolname NOT IN ('postgres', ${role}) AND rolname !~ '^pg_'),`,
@@ -1589,8 +1617,6 @@ export class DockerCommandAdapter implements DockerBootstrapAdapter {
         "image",
         "inspect",
         reference,
-        "--format",
-        dockerFormatJson,
       ]);
     } catch (error) {
       if (error instanceof DockerCommandError && error.exitCode === 1 &&
@@ -1945,8 +1971,6 @@ export class DockerCommandAdapter implements DockerBootstrapAdapter {
       "inspect",
       "--type",
       "container",
-      "--format",
-      dockerFormatJson,
       safeIdentity,
     ]));
   }
@@ -2035,8 +2059,21 @@ function parseStringArrayOrNull(value: unknown): string[] | null {
   return value;
 }
 
+function parseOptionalString(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new Error("Docker image response is malformed");
+  }
+  return value;
+}
+
 function parseDockerImageInspection(output: string): DockerImageInspection {
-  const parsed = parseJson(output, "Docker image response is malformed");
+  const parsedJson = parseJson(output, "Docker image response is malformed");
+  const parsed = Array.isArray(parsedJson)
+    ? parsedJson.length === 1 ? parsedJson[0] : null
+    : parsedJson;
   if (!isRecord(parsed) || !isRecord(parsed.Config)) {
     throw new Error("Docker image response is malformed");
   }
@@ -2072,6 +2109,8 @@ function parseDockerImageInspection(output: string): DockerImageInspection {
       Cmd: parseStringArrayOrNull(config.Cmd),
       Env: parseStringArrayOrNull(config.Env),
       Volumes: volumes,
+      User: parseOptionalString(config.User),
+      WorkingDir: parseOptionalString(config.WorkingDir),
     },
   };
 }
@@ -2236,6 +2275,8 @@ function parseDockerContainerInspection(output: string): DockerContainerInspecti
     !isNullableStringArray(config.Entrypoint) ||
     !isNullableStringArray(config.Cmd) ||
     !isNullableStringArray(config.Env) ||
+    config.User !== undefined && typeof config.User !== "string" ||
+    config.WorkingDir !== undefined && typeof config.WorkingDir !== "string" ||
     !isNullableRecord(config.Labels) ||
     !isNullableRecord(config.Volumes) ||
     !isNullableStringArray(hostConfig.Binds) ||
@@ -3454,6 +3495,8 @@ export function parseBootstrapStateManifest(
       "secretDirectory",
       "bootstrapSecretDirectory",
       "applicationCredentialReference",
+      "credentialLifecycleOriginAt",
+      "credentialExpiry",
       "clusterIdentity",
       "compatibilityVerifiedAt",
       "bootstrapCreatedAt",
@@ -3551,6 +3594,8 @@ export function parseBootstrapStateManifest(
       "finalStartedAt",
       "finalAttestedAt",
       "readyAt",
+      "credentialLifecycleOriginAt",
+      "credentialExpiry",
     ] as const) {
       if (
         targetValue[key] !== undefined &&
@@ -3946,6 +3991,7 @@ export function parseSecretStateManifest(value: unknown): SecretStateManifest {
           "bootstrapSqlReference",
           "applicationCredentialReference",
         ],
+        ["credentialLifecycleOriginAt", "credentialExpiry"],
       ) ||
       targetValue.purpose !== (index === 0 ? "integration" : "rehearsal") ||
       typeof targetValue.runId !== "string" ||
@@ -3960,6 +4006,10 @@ export function parseSecretStateManifest(value: unknown): SecretStateManifest {
     if (
       targetValue.databaseName !== identifiers.databaseName ||
       targetValue.roleName !== identifiers.roleName ||
+      targetValue.credentialLifecycleOriginAt !== undefined &&
+        !isValidManifestTimestamp(targetValue.credentialLifecycleOriginAt) ||
+      targetValue.credentialExpiry !== undefined &&
+        !isValidManifestTimestamp(targetValue.credentialExpiry) ||
       assertSafeBootstrapSecretPath(targetValue.secretDirectory) !==
         targetValue.secretDirectory
     ) {
@@ -7218,6 +7268,33 @@ export async function validateExistingPostgresStateRecovery(
   ) {
     throw new Error("PostgreSQL targets must use independent protected secret directories");
   }
+  for (const index of [0, 1] as const) {
+    const secretTarget = secretState.targets[index]!;
+    const bootstrapTarget = bootstrapState.targets[index]!;
+    const origin = secretTarget.credentialLifecycleOriginAt;
+    const expiry = secretTarget.credentialExpiry;
+    if (
+      origin === undefined || expiry === undefined ||
+      bootstrapTarget.credentialLifecycleOriginAt === undefined ||
+      bootstrapTarget.credentialExpiry === undefined ||
+      origin !== bootstrapTarget.credentialLifecycleOriginAt ||
+      expiry !== bootstrapTarget.credentialExpiry
+    ) {
+      throw new Error("Protected PostgreSQL credential lifecycle metadata is missing or inconsistent");
+    }
+    const originMs = Date.parse(origin);
+    const expiryMs = Date.parse(expiry);
+    if (
+      !Number.isFinite(originMs) || !Number.isFinite(expiryMs) ||
+      new Date(originMs).toISOString() !== origin ||
+      new Date(expiryMs).toISOString() !== expiry ||
+      originMs > Date.now() ||
+      expiryMs !== originMs + 24 * 60 * 60 * 1000 ||
+      expiryMs <= Date.now()
+    ) {
+      throw new Error("Protected PostgreSQL credential lifecycle metadata is invalid or expired");
+    }
+  }
 
   const secretParent = configuredSecretParent ??
     dirname(secretState.targets[0]!.secretDirectory);
@@ -9083,6 +9160,8 @@ function createDatabaseInitializationPlan(
   target: BootstrapTargetState,
   bootstrapPassword: string,
   applicationPassword: string,
+  credentialLifecycleOriginAt: string,
+  credentialExpiry: string,
 ): DatabaseInitializationPlan {
   return {
     purpose: target.purpose,
@@ -9090,6 +9169,8 @@ function createDatabaseInitializationPlan(
     databaseName: target.databaseName,
     roleName: target.roleName,
     password: applicationPassword,
+    credentialLifecycleOriginAt,
+    credentialExpiry,
     bootstrapPassword,
     bootstrapSqlPath: join(target.bootstrapSecretDirectory!, "bootstrap.sql"),
     applicationCredentialPath: join(
@@ -10078,10 +10159,19 @@ async function runBootstrapWorkflow(
   let state = recovery?.bootstrapState ??
     initialBootstrapStateManifest(resourceManifest, resourceManifestPath);
   let secretState: SecretStateManifest | undefined = recovery?.secretState;
-  const plans: Pick<DatabaseInitializationPlan, "databaseName" | "roleName">[] =
+  const plans: Pick<DatabaseInitializationPlan, "databaseName" | "roleName" | "credentialExpiry">[] =
     recovery === undefined
       ? []
-      : state.targets.map(({ databaseName, roleName }) => ({ databaseName, roleName }));
+      : state.targets.map((target) => {
+        if (!target.credentialExpiry) {
+          throw new Error("Protected PostgreSQL credential expiry is unavailable for recovery");
+        }
+        return {
+          databaseName: target.databaseName,
+          roleName: target.roleName,
+          credentialExpiry: target.credentialExpiry,
+        };
+      });
   const persistBootstrapCreatedCheckpoint = (
     purpose: PostgresTargetPurpose,
     bootstrapId: DockerContainerId,
@@ -10174,12 +10264,32 @@ async function runBootstrapWorkflow(
 
       for (const target of state.targets) {
         const bootstrapPassword = generateProtectedCredential();
+        const credentialLifecycleOriginAt = new Date().toISOString();
         const applicationPassword = generateProtectedCredential();
+        const credentialExpiry = new Date(
+          Date.parse(credentialLifecycleOriginAt) + 24 * 60 * 60 * 1000,
+        ).toISOString();
         const plan = createDatabaseInitializationPlan(
           target,
           bootstrapPassword,
           applicationPassword,
+          credentialLifecycleOriginAt,
+          credentialExpiry,
         );
+        state = updateBootstrapTarget(state, target.purpose, {
+          credentialLifecycleOriginAt,
+          credentialExpiry,
+        });
+        stateStore.write(state);
+        secretState = {
+          ...secretState,
+          targets: secretState.targets.map((secretTarget) =>
+            secretTarget.purpose === target.purpose
+              ? { ...secretTarget, credentialLifecycleOriginAt, credentialExpiry }
+              : secretTarget
+          ) as unknown as SecretStateManifest["targets"],
+        };
+        secretStore.write(secretState);
         plans.push(plan);
         writeProtectedBootstrapSecretFile(
           target.bootstrapSecretDirectory!,

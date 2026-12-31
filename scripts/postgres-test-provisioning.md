@@ -517,3 +517,128 @@ and CLI inspection alone cannot prevent an independent Docker client from
 attaching or changing resources after a check. Those controls require a trusted
 provisioner and exclusive daemon access; if either guarantee is unavailable,
 do not execute the PostgreSQL workflow.
+
+## Step 1.7A consolidated correction status
+
+The Step 1.7A work is code-level correction only. It does not mark Step 1 or M1
+complete and it does not constitute live infrastructure acceptance.
+
+### Docker metadata behavior
+
+The provisioner image parser now reconstructs `Config.User` and
+`Config.WorkingDir` in addition to entrypoint, command, environment and volumes.
+Absent fields remain `undefined`; explicitly empty strings remain `""`; null
+and malformed types are rejected. The direct two-target preflight path now
+uses raw `docker inspect` JSON for the exact container and image instead of a
+formatted `{{json .}}` projection. It validates `User` and `WorkingDir` at the
+trust boundary. Missing, null or malformed metadata fails closed. Both missing
+fields cannot constitute successful attestation because the container-user and
+container-working-directory checks require present values on both image and
+container and require exact equality.
+
+The PostgreSQL image, bootstrap helper and Node runner remain distinct
+contracts. PostgreSQL container user/working-directory defaults must match the
+pinned PostgreSQL image. The runner contract separately requires
+`1000:1000` and `/workspace`. The existing digest, identity, network, mount,
+volume, environment, entrypoint, command, namespace, device and capability
+controls remain unchanged.
+
+The direct raw-inspection change is not live-verified in this iteration. A
+future V5 live preflight must establish that raw Docker JSON preserves explicit
+empty strings for the exact pinned PostgreSQL image and container.
+
+### PostgreSQL 18 compatibility
+
+The identity query now uses `host(inet_server_addr())` instead of
+`inet_server_addr()::text`. PostgreSQL `inet` output can include a CIDR suffix;
+`host(inet)` returns the mask-free address text required to match the Docker
+container address. Server port remains `inet_server_port()`, version remains
+`current_setting('server_version_num')::integer`, and the existing PostgreSQL
+18 major-version check remains unchanged.
+
+The existing role attributes, credential expiry, exact database/role identity,
+all-database effective CONNECT boundary, strict result-shape/type validation,
+empty-catalog verification, bounded SQLSTATE diagnostics and pool disposal
+remain intact. The restricted `data_directory` SQL was already removed in the
+accepted checkpoint; host-side `PGDATA`, volume, mount and cluster identity
+attestation remains authoritative.
+
+Catalog visibility for `pg_subscription`, `pg_largeobject_metadata` and
+`pg_db_role_setting` is fail-closed in code. Mocked tests cannot prove live
+catalog privilege behavior. In particular, live PostgreSQL 18 verification is
+required to establish that the restricted application role can read only the
+required `pg_subscription.subname` projection without broad catalog access.
+Permission errors remain failures and are never silently treated as empty.
+
+### Container lifetime policy
+
+The approved normal policy is two hours from original container creation. The
+separate recovery policy remains 24 hours only for eligible never-started
+containers. Restart timestamps do not reset age. A previously running container
+cannot qualify for recovery, and recovery eligibility does not bypass freshness
+checks. The two-hour limit is an acceptance boundary, not automatic resource
+termination.
+
+The original security rationale is to prevent stale disposable resources from
+being reused and to keep recovery narrowly bounded. The two-hour normal window
+provides a practical bounded operator/debugging window while preserving the
+24-hour never-started recovery boundary. V4 exceeded the normal limit and
+therefore cannot qualify for the 24-hour never-started recovery policy.
+
+Application credential expiry is finite and bounded to 24 hours from the
+authoritative credential lifecycle origin. New state persists both origin and
+expiry. Existing historical state without these fields fails closed. Recovery
+must not extend or renew an existing credential. Repeated plan reconstruction
+uses the persisted expiry and does not generate a later expiry. PostgreSQL
+password expiration does not automatically terminate an existing authenticated
+session.
+
+### Outstanding dependency findings
+
+The new Codespace audit findings remain outstanding security acceptance
+findings and are not changed during this correction: full npm audit reported
+15 vulnerabilities (one critical, seven high, seven moderate); production-only
+reported eight (seven high, one moderate). Affected chains include Axios, ws,
+Zod, Resend, domutils, esbuild, Vite, Drizzle Kit and Tailwind Typography.
+Six package installation scripts are not covered by allowScripts. No package,
+lockfile, dependency version or installation-script approval was changed.
+A dependency finding blocks safe infrastructure execution only if the specific
+evidence demonstrates that the affected dependency is reachable in the
+execution path and cannot be safely isolated.
+
+### Proposed V5 runbook
+
+Do not execute this runbook in this iteration.
+
+1. Verify repository branch, HEAD, clean working tree, Node/npm/Docker versions,
+   and the exact approved checkpoint. Stop if any differs.
+2. Verify Docker daemon availability, active context, daemon identity and trusted
+   exclusive control. Confirm no other Docker client can change resources.
+3. Run read-only `plan` and `images verify`; verify the exact approved image
+   digests and repository references. Stop on mismatch or unavailable image.
+4. Create a new dedicated disposable state directory with an absolute,
+   symlink-free path. Never reuse V1-V4 state or credentials.
+5. Authorize creation and bootstrap for two independent targets. Record the
+   state directory, run IDs and container IDs without printing secrets.
+6. Run two-target live preflight. Both targets must pass the same Docker and SQL
+   attestations. Stop on any failed requirement code or SQLSTATE category.
+7. Run integration and migration rehearsal sequencing only after both preflights
+   pass. Run integration first, then migration rehearsal, as documented by the
+   existing workflow. Do not run live integration or migration in this iteration.
+8. Expected success: both target proofs are distinct and isolated; both database
+   identities, roles, ports, addresses, clusters and privileges match; both
+   catalogs are empty where required; both preflights return success; the
+   integration/migration workflow reaches its documented success output.
+9. Stop immediately on age-limit failure, container-user or working-directory
+   mismatch, digest mismatch, daemon control loss, unexpected resource
+   attachment, catalog permission error, malformed result shape/type, changed
+   cluster identity, or any bounded failed requirement code.
+10. Preserve resource ownership and cleanup requirements. Remove only exact
+    runner containers and temporary secret files created by the run. After
+    separately authorized cleanup, remove only exact database containers,
+    networks and volumes for the recorded run IDs. Old V1-V4 resources require
+    separately authorized cleanup and are not assumed to exist.
+
+Live acceptance requires both disposable PostgreSQL targets to pass two-target
+preflight. Unit tests, Docker metadata alone and one-target success do not
+constitute final infrastructure acceptance.

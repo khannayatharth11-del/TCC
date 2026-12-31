@@ -132,11 +132,14 @@ chgrp "$gid" "$temp_dir/application-password"
       const peer = makeTargetDatabaseIdentifiers(
         parseProvisionerRunId("1b4a1f2c-7d3e-4a56-8b90-123456789abc"),
       );
+      const credentialLifecycleOriginAt = new Date().toISOString();
       const plan = {
         purpose: "integration" as const,
         runId: parseProvisionerRunId("0b4a1f2c-7d3e-4a56-8b90-123456789abc"),
         ...current,
         password: readFileSync(process.env.PROBE_APPLICATION_PASSWORD_PATH!, "utf8"),
+        credentialLifecycleOriginAt,
+        credentialExpiry: new Date(Date.parse(credentialLifecycleOriginAt) + 60 * 60 * 1000).toISOString(),
         bootstrapPassword: "compatibility-probe-only",
         bootstrapSqlPath: "/run/secrets/postgres/bootstrap.sql",
         applicationCredentialPath: "/run/secrets/postgres/application.json",

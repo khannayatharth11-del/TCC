@@ -20,6 +20,7 @@ import {
   disposablePostgresNetworkAlias,
   parseDisposablePostgresTarget,
   parseDisposableRunId,
+  parseLiveCredentialExpiry,
   redactPostgresSecrets,
   verifyDisposablePostgresDatabase,
   type DisposablePostgresContainerProof,
@@ -83,11 +84,16 @@ function readRunnerTarget(): {
     throw new Error("Host-attested PostgreSQL container proof does not match the target run");
   }
 
+  const expectedCredentialExpiry = process.env.CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY;
+  if (!expectedCredentialExpiry) {
+    throw new Error("PostgreSQL runner requires an exact expected credential expiry");
+  }
   const target = parseDisposablePostgresTarget(
     connectionString,
     "CYBERCONNECT_POSTGRES_RUNNER_DATABASE_URL",
     networkAlias,
     runId,
+    parseLiveCredentialExpiry(expectedCredentialExpiry),
   );
   if (
     process.env.DATABASE_URL !== target.connectionString ||
@@ -360,6 +366,7 @@ function loadRunnerSecretEnvironment(): void {
     "DATABASE_TARGET",
     "DATABASE_EXPECTED_HOST",
     "CYBERCONNECT_POSTGRES_RUNNER_DATABASE_URL",
+    "CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY",
     "CYBERCONNECT_POSTGRES_RUNNER_RUN_ID",
     "CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON",
     "CYBERCONNECT_POSTGRES_RUNNER_REQUIRE_EMPTY",
@@ -403,6 +410,7 @@ main()
       "DATABASE_EXPECTED_HOST",
       "CYBERCONNECT_POSTGRES_RUNNER_SECRET_FILE",
       "CYBERCONNECT_POSTGRES_RUNNER_DATABASE_URL",
+      "CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY",
       "CYBERCONNECT_POSTGRES_RUNNER_RUN_ID",
       "CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON",
       "CYBERCONNECT_POSTGRES_RUNNER_REQUIRE_EMPTY",

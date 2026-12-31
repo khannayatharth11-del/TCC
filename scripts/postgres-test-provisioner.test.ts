@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, type SpawnOptions } from "node:child_process";
 import {
   chmodSync,
+  existsSync,
   lstatSync,
   linkSync,
   mkdtempSync,
@@ -129,6 +130,8 @@ function postgresImage(
       Cmd: ["postgres"],
       Env: [...postgresEnvironment],
       Volumes: { "/var/lib/postgresql": {} },
+      User: "",
+      WorkingDir: "",
     },
     ...overrides,
   };
@@ -175,6 +178,8 @@ function nodeImage(
       Cmd: ["node"],
       Env: [],
       Volumes: null,
+      User: "",
+      WorkingDir: "",
     },
     ...overrides,
   };
@@ -368,6 +373,8 @@ class FakeDockerAdapter implements DockerProvisioningAdapter {
         Env: [...postgresEnvironment],
         Labels: { ...target.containerLabels },
         Volumes: { "/var/lib/postgresql": {} },
+        User: "",
+        WorkingDir: "",
       },
       HostConfig: {
         Binds: [],
@@ -507,6 +514,7 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
     failExecAt: string | undefined;
     failRetirementAssertion = false;
     verificationOutputOverride: string | undefined;
+    roleCredentialExpiryByRole = new Map<string, string>();
     failStartBeforeDispatch = false;
     loseStartResponse = false;
     afterBootstrapStart:
@@ -578,6 +586,8 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
           ],
           Labels: { ...spec.labels },
           Volumes: { "/var/lib/postgresql": {} },
+          User: "",
+          WorkingDir: "",
         },
         HostConfig: {
           Binds: null,
@@ -703,6 +713,16 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
       if (isBootstrapContainer) this.beforeBootstrapStartDispatch?.(identity);
       this.startRequests.push(identity);
       const operation = isBootstrapContainer ? "bootstrap:start" : "final:start";
+      if (isBootstrapContainer) {
+        const spec = this.bootstrapSpecs.get(identity);
+        const bootstrapSqlPath = spec?.bootstrapSqlFile;
+        if (bootstrapSqlPath && existsSync(bootstrapSqlPath)) {
+          const bootstrapSql = readFileSync(bootstrapSqlPath, "utf8");
+          const role = bootstrapSql.match(/CREATE ROLE "([^"]+)"/)?.[1];
+          const expiry = bootstrapSql.match(/VALID UNTIL '([^']+)'/)?.[1];
+          if (role && expiry) this.roleCredentialExpiryByRole.set(role, expiry);
+        }
+      }
       if (isBootstrapContainer) this.beforeBootstrapStart?.(identity);
       if (isBootstrapContainer) {
         this.bootstrapLifecycleEvents.push(`dispatch:${identity}`);
@@ -813,11 +833,14 @@ class FakeBootstrapAdapter extends FakeDockerAdapter implements DockerBootstrapA
         }
         const role = command.match(/r\.rolname='([^']+)'/)?.[1];
         const database = command.match(/WHERE d\.datname='([^']+)'/)?.[1];
+        const expectedCredentialExpiry = command.match(/'expectedCredentialExpiry', '([^']+)'/)?.[1];
         if (!role || !database) throw new Error("verification query malformed");
         return JSON.stringify({
           clusterIdentity: this.clusterIdentity,
           databaseName: database,
           roleName: role,
+          expectedCredentialExpiry: expectedCredentialExpiry ?? "",
+          credentialExpiry: this.roleCredentialExpiryByRole.get(role) ?? "",
           ownerName: role,
           unexpectedDatabaseCount: 0,
           unexpectedRoleCount: 0,
@@ -1101,6 +1124,10 @@ async function createBootstrapCreatedCheckpoint() {
   assert.equal(bootstrapState.pendingResource?.purpose, "integration");
   assert.equal(bootstrapState.pendingResource?.kind, "bootstrap-container");
   assert.equal(secretState.status, "partial");
+  for (const target of secretState.targets) {
+    if (!target.credentialExpiry) throw new Error("checkpoint credential expiry unavailable");
+    docker.roleCredentialExpiryByRole.set(target.roleName, target.credentialExpiry);
+  }
   assert.ok(bootstrapState.targets[0].bootstrapContainerId);
   assert.equal(bootstrapState.targets[1].bootstrapContainerId, undefined);
 
@@ -1195,7 +1222,9 @@ async function createRehearsalCreatedAfterIntegrationCheckpoint() {
         secretDirectoryFactory,
       }),
     ),
+    () => true,
   );
+  assert.ok(docker.roleCredentialExpiryByRole.size > 0);
   docker.beforeBootstrapStartDispatch = undefined;
   return {
     stateDirectory,
@@ -1529,6 +1558,8 @@ function pseudoTerminalChildScript(): string {
       Cmd: ["postgres"],
       Env: postgresEnvironment,
       Volumes: { "/var/lib/postgresql": {} },
+      User: "",
+      WorkingDir: "",
     },
   };
   const nodeImage = {
@@ -1541,6 +1572,8 @@ function pseudoTerminalChildScript(): string {
       Cmd: ["node"],
       Env: [],
       Volumes: null,
+      User: "",
+      WorkingDir: "",
     },
   };
   const images = new Map([
@@ -2139,6 +2172,8 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
     databaseName: identifiers.databaseName,
     roleName: identifiers.roleName,
     password: "pa'ss",
+    credentialLifecycleOriginAt: "2026-12-30T23:59:59.000Z",
+    credentialExpiry: "2026-12-31T23:59:59.000Z",
     bootstrapPassword: "bootstrap",
     bootstrapSqlPath: "/tmp/bootstrap.sql",
     applicationCredentialPath: "/tmp/application.json",
@@ -2151,6 +2186,7 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
   assert.equal(sql.includes("NOBYPASSRLS"), true);
   assert.equal(sql.includes("NOINHERIT"), true);
   assert.equal(sql.includes("pa''ss"), true);
+  assert.equal(sql.includes("VALID UNTIL '2026-12-31T23:59:59.000Z'"), true);
   assert.equal(sql.includes("REVOKE CONNECT ON DATABASE"), true);
   assert.equal(sql.includes("ALTER ROLE postgres NOLOGIN PASSWORD NULL"), false);
 
@@ -2177,6 +2213,8 @@ test("bootstrap SQL uses safe identifiers, escaped literals, and restrictive rol
       clusterIdentity: "123456789012345678",
       databaseName: identifiers.databaseName,
       roleName: identifiers.roleName,
+      expectedCredentialExpiry: "2026-12-31T23:59:59.000Z",
+      credentialExpiry: "2026-12-31T23:59:59.000Z",
       ownerName: identifiers.roleName,
       unexpectedDatabaseCount: 0,
       unexpectedRoleCount: 0,
@@ -2310,6 +2348,8 @@ test("integration and rehearsal initialization SQL isolate each target without c
       databaseName: identifiers.databaseName,
       roleName: identifiers.roleName,
       password: "dummy-application-password",
+      credentialLifecycleOriginAt: "2026-12-30T23:59:59.000Z",
+      credentialExpiry: "2026-12-31T23:59:59.000Z",
       bootstrapPassword: "dummy-bootstrap-password",
       bootstrapSqlPath: "/tmp/bootstrap.sql",
       applicationCredentialPath: "/tmp/application.json",
@@ -2809,6 +2849,41 @@ test("malformed image inspection data is rejected without returning raw response
   );
 });
 
+test("image inspection preserves metadata presence and rejects malformed types", async () => {
+  const inspectNodeConfig = async (
+    mutate: (config: Record<string, unknown>) => void,
+    rawArray = false,
+  ) => {
+    const config: Record<string, unknown> = { ...nodeImage().Config };
+    mutate(config);
+    const inspection = { ...nodeImage(), Config: config };
+    const output = JSON.stringify(rawArray ? [inspection] : inspection);
+    const executor: DockerCommandExecutor = async () => ({ exitCode: 0, stdout: output });
+    return new DockerCommandAdapter(executor, safeEnvironment()).inspectImage(nodeReference);
+  };
+
+  const empty = await inspectNodeConfig(() => {});
+  assert.equal(empty?.Config.User, "");
+  assert.equal(empty?.Config.WorkingDir, "");
+  const rawArray = await inspectNodeConfig(() => {}, true);
+  assert.equal(rawArray?.Config.User, "");
+  assert.equal(rawArray?.Config.WorkingDir, "");
+  const nonempty = await inspectNodeConfig((config) => {
+    config.User = "1000:1000";
+    config.WorkingDir = "/workspace";
+  });
+  assert.equal(nonempty?.Config.User, "1000:1000");
+  assert.equal(nonempty?.Config.WorkingDir, "/workspace");
+  const absent = await inspectNodeConfig((config) => {
+    delete config.User;
+    delete config.WorkingDir;
+  });
+  assert.equal(absent?.Config.User, undefined);
+  assert.equal(absent?.Config.WorkingDir, undefined);
+  await assert.rejects(() => inspectNodeConfig((config) => { config.User = null; }), /Docker image response is malformed/);
+  await assert.rejects(() => inspectNodeConfig((config) => { config.WorkingDir = 1; }), /Docker image response is malformed/);
+});
+
 test("image inspection normalizes omitted volumes and rejects malformed configurations", async () => {
   const inspectNodeImage = async (includeVolumes: boolean, volumes: unknown) => {
     const config: Record<string, unknown> = { ...nodeImage().Config };
@@ -3051,6 +3126,11 @@ test("bootstrap lifecycle initializes independent targets and retires bootstrap 
         0o7777,
       0o440,
     );
+    const bootstrapSql = readFileSync(join(target!.bootstrapSecretDirectory!, "bootstrap.sql"), "utf8");
+    const role = bootstrapSql.match(/CREATE ROLE "([^"]+)"/)?.[1];
+    const expiry = bootstrapSql.match(/VALID UNTIL '([^']+)'/)?.[1];
+    if (!role || !expiry) throw new Error("bootstrap SQL expiry unavailable");
+    docker.roleCredentialExpiryByRole.set(role, expiry);
     assert.equal(
       lstatSync(target!.bootstrapSecretDirectory!).gid,
       process.getgid?.(),
@@ -6222,6 +6302,8 @@ test("database verification drift prevents bootstrap credential retirement", asy
     clusterIdentity: checkpoint.docker.clusterIdentity,
     databaseName: identifiers.databaseName,
     roleName: identifiers.roleName,
+    expectedCredentialExpiry: "2026-12-31T23:59:59.000Z",
+    credentialExpiry: "2026-12-31T23:59:59.000Z",
     ownerName: identifiers.roleName,
     unexpectedDatabaseCount: 0,
     unexpectedRoleCount: 0,
@@ -8000,8 +8082,8 @@ test("diagnose rejects extended age when a created container has StartedAt popul
   const integration = manifest.targets[0]!;
   const container = docker.containers.get(integration.containerId!)!;
   const volume = docker.volumes.get(integration.volumeName)!;
-  container.Created = new Date(Date.now() - 99 * 60_000).toISOString();
-  container.State.StartedAt = new Date(Date.now() - 98 * 60_000).toISOString();
+  container.Created = new Date(Date.now() - 3 * 60 * 60_000).toISOString();
+  container.State.StartedAt = new Date(Date.now() - 2 * 60 * 60_000 - 59 * 60_000).toISOString();
   volume.CreatedAt = new Date(Date.parse(container.Created) - 10_000).toISOString();
   (manifest.targets[0] as { volumeCreatedAt?: string }).volumeCreatedAt = volume.CreatedAt;
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
@@ -8579,6 +8661,8 @@ test("Docker container inspection requires a top-level non-negative safe Restart
       Env: [],
       Labels: {},
       Volumes: null,
+      User: "",
+      WorkingDir: "",
     },
     HostConfig: {
       Binds: null,
@@ -8621,7 +8705,7 @@ test("Docker container inspection requires a top-level non-negative safe Restart
       },
     ],
   };
-  let response = JSON.stringify(inspection);
+  let response = JSON.stringify([inspection]);
   const executor: DockerCommandExecutor = async () => ({ exitCode: 0, stdout: response });
   const adapter = new DockerCommandAdapter(executor, safeEnvironment());
   const identity = parseDockerContainerId("a".repeat(64));
@@ -8639,6 +8723,17 @@ test("Docker container inspection requires a top-level non-negative safe Restart
     parsed.Mounts[1]?.Type === "volume" ? parsed.Mounts[1].Name : undefined,
     `cyberconnect-postgres-${integrationRunId}`,
   );
+
+  const config = inspection.Config as Record<string, unknown>;
+  config.User = null;
+  response = JSON.stringify(inspection);
+  await assert.rejects(() => adapter.inspectContainer(identity), /container inspection is malformed/);
+  config.User = "";
+  config.WorkingDir = 1;
+  response = JSON.stringify(inspection);
+  await assert.rejects(() => adapter.inspectContainer(identity), /container inspection is malformed/);
+  config.WorkingDir = "";
+  response = JSON.stringify(inspection);
 
   inspection.Mounts = [{
     Type: "bind",

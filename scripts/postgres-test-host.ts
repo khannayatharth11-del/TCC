@@ -68,6 +68,7 @@ const runnerEnvironmentKeys = [
   "DATABASE_TARGET",
   "DATABASE_EXPECTED_HOST",
   "CYBERCONNECT_POSTGRES_RUNNER_DATABASE_URL",
+  "CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY",
   "CYBERCONNECT_POSTGRES_RUNNER_RUN_ID",
   "CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON",
   "CYBERCONNECT_POSTGRES_RUNNER_REQUIRE_EMPTY",
@@ -403,7 +404,9 @@ export async function loadPostgresTarget(
       bootstrapTarget.runId !== targetState.runId ||
       bootstrapTarget.containerId === undefined ||
       bootstrapTarget.readyAt === undefined ||
-      bootstrapTarget.clusterIdentity === undefined
+      bootstrapTarget.clusterIdentity === undefined ||
+      targetState.credentialLifecycleOriginAt === undefined ||
+      targetState.credentialExpiry === undefined
     ) {
       throw new Error("Protected PostgreSQL bootstrap state target is malformed");
     }
@@ -418,7 +421,13 @@ export async function loadPostgresTarget(
     const target = validated.targetConnections[
       kind === "integration" ? 0 : 1
     ];
+    const credentialOriginMs = Date.parse(targetState.credentialLifecycleOriginAt);
+    const credentialExpiryMs = Date.parse(targetState.credentialExpiry);
     if (
+      !Number.isFinite(credentialOriginMs) ||
+      !Number.isFinite(credentialExpiryMs) ||
+      credentialExpiryMs !== credentialOriginMs + 24 * 60 * 60 * 1000 ||
+      credentialExpiryMs <= Date.now() ||
       targetState.runId !== runId ||
       targetState.databaseName !== target.databaseName ||
       targetState.roleName !== target.username ||
@@ -428,10 +437,11 @@ export async function loadPostgresTarget(
       throw new Error("Protected PostgreSQL target identity is inconsistent");
     }
     return {
-      target,
+      target: { ...target, credentialExpiry: targetState.credentialExpiry },
       containerId,
       runId,
       expectedClusterIdentity: bootstrapTarget.clusterIdentity,
+      expectedCredentialExpiry: targetState.credentialExpiry,
     };
   }
   const runId = parseDisposableRunId(
@@ -508,6 +518,7 @@ function makeRunnerEnvironment(
     DATABASE_TARGET: "development",
     DATABASE_EXPECTED_HOST: target.hostname,
     CYBERCONNECT_POSTGRES_RUNNER_DATABASE_URL: target.connectionString,
+    CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY: target.credentialExpiry,
     CYBERCONNECT_POSTGRES_RUNNER_RUN_ID: proof.runId,
     CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON: JSON.stringify(proof),
     CYBERCONNECT_POSTGRES_RUNNER_REQUIRE_EMPTY: String(requireEmpty),
@@ -705,6 +716,9 @@ export async function runPostgresTestRunner(
     throw new Error("PostgreSQL runner source or dependency mount is not an approved read-only path");
   }
   assertPostgresTargetEnvironmentName(target, proof);
+  if (!target.credentialExpiry) {
+    throw new Error("PostgreSQL runner requires an exact expected credential expiry");
+  }
   adapter.assertLocalDockerEndpoint();
   const currentProof = adapter.inspectTarget(target, proof.containerId, proof.runId);
   sameProof(proof, currentProof);

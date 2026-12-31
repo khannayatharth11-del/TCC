@@ -9,6 +9,7 @@ export interface DisposablePostgresTarget {
   port: number;
   databaseName: string;
   username: string;
+  credentialExpiry?: string;
 }
 
 export interface DisposablePostgresContainerProof {
@@ -30,6 +31,7 @@ export interface DisposablePostgresPreflightTarget {
   containerId: string;
   runId: string;
   expectedClusterIdentity?: string;
+  expectedCredentialExpiry?: string;
 }
 
 export interface DockerPortBinding {
@@ -294,7 +296,7 @@ const forbiddenParameters = new Set([
   "servicefile",
   "user",
 ]);
-const maxDisposableContainerAgeMs = 30 * 60 * 1000;
+const maxDisposableContainerAgeMs = 2 * 60 * 60 * 1000;
 const maxRecoveryDisposableContainerAgeMs = 24 * 60 * 60 * 1000;
 const dockerNeverStartedTimestamp = "0001-01-01T00:00:00Z";
 const dockerNeverFinishedTimestamp = "0001-01-01T00:00:00Z";
@@ -331,6 +333,7 @@ export function parseDisposablePostgresTarget(
   variableName: string,
   expectedNetworkAlias: string,
   attestedRunId?: string,
+  expectedCredentialExpiry?: string,
 ): DisposablePostgresTarget {
   if (!connectionString) {
     throw new Error(`${variableName} must explicitly name a disposable PostgreSQL test database`);
@@ -408,13 +411,33 @@ export function parseDisposablePostgresTarget(
     throw new Error(`${variableName} must use a strong temporary test credential`);
   }
 
+  let credentialExpiry: string | undefined;
+  if (expectedCredentialExpiry !== undefined) {
+    const expiryMs = Date.parse(expectedCredentialExpiry);
+    if (!Number.isFinite(expiryMs) ||
+        new Date(expiryMs).toISOString() !== expectedCredentialExpiry) {
+      throw new Error(`${variableName} credential expiry is malformed`);
+    }
+    credentialExpiry = expectedCredentialExpiry;
+  }
   return {
     connectionString,
     hostname,
     port,
     databaseName,
     username,
+    credentialExpiry,
   };
+}
+
+export function parseLiveCredentialExpiry(value: string): string {
+  const expiryMs = Date.parse(value);
+  if (!Number.isFinite(expiryMs) ||
+      new Date(expiryMs).toISOString() !== value ||
+      expiryMs <= Date.now()) {
+    throw new Error("Live PostgreSQL credential expiry is missing, malformed or expired");
+  }
+  return value;
 }
 
 export function parseDisposableContainerId(value: string | undefined, variableName: string): string {
@@ -654,6 +677,14 @@ export function assertPostgresContainerEnvironment(
   }
 }
 
+export function parseDockerJsonSingle(value: unknown): Record<string, unknown> {
+  if (!Array.isArray(value) || value.length !== 1 ||
+      value[0] === null || typeof value[0] !== "object" || Array.isArray(value[0])) {
+    throw new Error("Disposable PostgreSQL container isolation could not be verified");
+  }
+  return value[0] as Record<string, unknown>;
+}
+
 function dockerJson<T>(args: string[]): T {
   try {
     const output = execFileSync("docker", args, {
@@ -669,6 +700,35 @@ function dockerJson<T>(args: string[]): T {
     });
     const parsed: unknown = JSON.parse(output);
     return (Array.isArray(parsed) ? parsed[0] : parsed) as T;
+  } catch {
+    throw new Error("Disposable PostgreSQL container isolation could not be verified");
+  }
+}
+
+export function assertDockerMetadataConfig(config: unknown, label: string): void {
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error(`${label} Docker metadata is malformed`);
+  }
+  const metadata = config as Record<string, unknown>;
+  if (typeof metadata.User !== "string" || typeof metadata.WorkingDir !== "string") {
+    throw new Error(`${label} Docker metadata is absent or malformed`);
+  }
+}
+
+function dockerJsonSingle<T>(args: string[]): T {
+  try {
+    const output = execFileSync("docker", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: process.env.HOME ?? "",
+        TMPDIR: process.env.TMPDIR ?? "/tmp",
+      },
+    });
+    return parseDockerJsonSingle(JSON.parse(output)) as T;
   } catch {
     throw new Error("Disposable PostgreSQL container isolation could not be verified");
   }
@@ -1408,10 +1468,10 @@ export function validateDisposablePostgresContainerRequirements(
     () => containerAge <= maxContainerAgeMs,
     maxContainerAgeMs === maxRecoveryDisposableContainerAgeMs
       ? "Container age is within the 24-hour recovery limit."
-      : "Container age is within the 30-minute normal limit.",
+      : "Container age is within the two-hour normal limit.",
     maxContainerAgeMs === maxRecoveryDisposableContainerAgeMs
       ? "Container exceeds the 24-hour recovery age limit."
-      : "Container exceeds the 30-minute normal age limit.",
+      : "Container exceeds the two-hour normal age limit.",
   );
   if (agePolicy === "recovery") {
     addCheck(
@@ -1480,15 +1540,19 @@ export function validateDisposablePostgresContainerRequirements(
   );
   addCheck(
     "container-user",
-    () => container.Config.User === image.Config.User,
+    () => typeof container.Config.User === "string" &&
+      typeof image.Config.User === "string" &&
+      container.Config.User === image.Config.User,
     "Container user matches the pinned image default.",
-    "Container user overrides the pinned image default.",
+    "Container user is absent or overrides the pinned image default.",
   );
   addCheck(
     "container-working-directory",
-    () => container.Config.WorkingDir === image.Config.WorkingDir,
+    () => typeof container.Config.WorkingDir === "string" &&
+      typeof image.Config.WorkingDir === "string" &&
+      container.Config.WorkingDir === image.Config.WorkingDir,
     "Container working directory matches the pinned image default.",
-    "Container working directory overrides the pinned image default.",
+    "Container working directory is absent or overrides the pinned image default.",
   );
   addCheck(
     "container-environment",
@@ -1816,23 +1880,21 @@ export function inspectDisposablePostgresContainer(
   ]);
   assertLocalDockerEndpoint(dockerContext.Endpoints?.docker?.Host);
 
-  const container = dockerJson<DockerContainerInspection>([
+  const container = dockerJsonSingle<DockerContainerInspection>([
     "inspect",
     "--type=container",
-    "--format",
-    "{{json .}}",
     containerId,
   ]);
   if (!container) {
     throw new Error("Disposable PostgreSQL container isolation could not be verified");
   }
-  const image = dockerJson<DockerImageInspection>([
+  const image = dockerJsonSingle<DockerImageInspection>([
     "image",
     "inspect",
-    "--format",
-    "{{json .}}",
     container.Image,
   ]);
+  assertDockerMetadataConfig(container.Config, "Disposable PostgreSQL container");
+  assertDockerMetadataConfig(image?.Config, "Pinned PostgreSQL image");
   const networkId = Object.values(container.NetworkSettings.Networks ?? {})[0]?.NetworkID;
   if (!image || !networkId) {
     throw new Error("Disposable PostgreSQL container isolation could not be verified");
@@ -1964,7 +2026,9 @@ export function assertPostgresDatabaseIdentity(
     identity.inherited_role_count !== 0 ||
     identity.other_owned_database_count !== 0 ||
     !Number.isFinite(credentialExpiry) ||
-    credentialExpiry <= Date.now()
+    credentialExpiry <= Date.now() ||
+    (target.credentialExpiry !== undefined &&
+      credentialExpiry !== Date.parse(target.credentialExpiry))
   ) {
     throw new Error("PostgreSQL instance identity or test-only role privileges are unsafe");
   }
@@ -2138,7 +2202,7 @@ const identityQuery = `
          current_user AS connected_role,
          session_user AS authenticated_role,
          role_catalog.oid::text AS authenticated_role_oid,
-         inet_server_addr()::text AS server_address,
+         host(inet_server_addr()) AS server_address,
          inet_server_port() AS server_port,
          current_setting('server_version_num')::integer AS server_version_num,
          db_catalog.oid::text AS database_oid,

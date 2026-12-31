@@ -32,7 +32,10 @@ import {
   assertPostgresRunnerRuntimeState,
   POSTGRES_RUNNER_HOLD_COMMAND,
   assertApprovedPostgresRunnerImage,
+  assertDockerMetadataConfig,
+  parseDockerJsonSingle,
   parseDisposablePostgresTarget,
+  parseLiveCredentialExpiry,
   parsePostgresClusterIdentity,
   parseDisposableRunId,
   parsePostgresDataDirectory,
@@ -195,6 +198,8 @@ function safeContainerInspection(): DockerContainerInspection {
         "com.cyberconnect.disposable-postgres.network-alias": networkAlias,
       },
       Volumes: { [pinnedPostgresVolumePath]: {} },
+      User: "",
+      WorkingDir: "",
     },
     HostConfig: {
       Binds: null,
@@ -285,6 +290,8 @@ function safeImageInspection(
       Cmd: cmd,
       Env: env,
       Volumes: { [pinnedPostgresVolumePath]: {} },
+      User: "",
+      WorkingDir: "",
     },
   };
 }
@@ -348,6 +355,24 @@ test("disposable PostgreSQL target accepts only its exact attested internal-netw
   assert.equal(target.databaseName, "cyberconnect_test");
   assert.equal(target.username, "cyber_test_role");
   assert.equal(target.connectionString, safeUrl);
+});
+
+test("live credential expiry parser rejects missing, empty, malformed and expired values", () => {
+  for (const value of ["", "not-a-date", new Date(Date.now() - 1_000).toISOString()]) {
+    assert.throws(() => parseLiveCredentialExpiry(value), /missing, malformed or expired/);
+  }
+  const future = new Date(Date.now() + 60_000).toISOString();
+  assert.equal(parseLiveCredentialExpiry(future), future);
+});
+
+test("disposable PostgreSQL target rejects malformed expected credential expiry", () => {
+  assert.throws(() => parseDisposablePostgresTarget(
+    safeUrl,
+    "CYBERCONNECT_PG_TEST_DATABASE_URL",
+    networkAlias,
+    undefined,
+    "not-a-date",
+  ), /credential expiry is malformed/);
 });
 
 test("disposable PostgreSQL target rejects missing, malformed, remote, and non-test targets", () => {
@@ -596,6 +621,28 @@ test("created PostgreSQL container accepts Docker's unstarted internal-network i
   assert.deepEqual(proof.containerAddresses, []);
 });
 
+test("normal age policy uses inclusive two-hour boundary", () => {
+  const nowMs = Date.now();
+  const checksAtAge = (ageMs: number) => validateDisposablePostgresContainerRequirements(
+    target,
+    containerId,
+    runId,
+    { ...safeContainerInspection(), Created: new Date(nowMs - ageMs).toISOString() },
+    safeImageInspection(),
+    "running",
+    nowMs,
+  );
+  assert.equal(checksAtAge(2 * 60 * 60_000 - 1).find((check) => check.code === "container-age-within-limit")?.passed, true);
+  assert.equal(checksAtAge(2 * 60 * 60_000).find((check) => check.code === "container-age-within-limit")?.passed, true);
+  assert.equal(checksAtAge(2 * 60 * 60_000 + 1).find((check) => check.code === "container-age-within-limit")?.passed, false);
+  assert.equal(checksAtAge(-2 * 60_000).find((check) => check.code === "container-age-not-future")?.passed, false);
+  const malformed = safeContainerInspection();
+  malformed.Created = "invalid";
+  assert.equal(validateDisposablePostgresContainerRequirements(
+    target, containerId, runId, malformed, safeImageInspection(), "running", nowMs,
+  ).find((check) => check.code === "container-created-time")?.passed, false);
+});
+
 test("recovery age policy admits only owned never-started containers up to 24 hours", () => {
   const nowMs = Date.now();
   const createAgedResources = (ageMs: number) => {
@@ -629,19 +676,31 @@ test("recovery age policy admits only owned never-started containers up to 24 ho
     safeCreatedNetworkInspection(),
     ninetyNineMinutes.volumes,
   ));
-  assert.throws(
-    () => assertCreatedDisposablePostgresContainer(
-      target,
-      containerId,
-      runId,
-      ninetyNineMinutes.container,
-      safeImageInspection(),
-      safeCreatedNetworkInspection(),
-      ninetyNineMinutes.volumes,
-      [containerId],
-    ),
-    /disposable-instance requirements/,
+  assert.doesNotThrow(() => assertCreatedDisposablePostgresContainer(
+    target,
+    containerId,
+    runId,
+    ninetyNineMinutes.container,
+    safeImageInspection(),
+    safeCreatedNetworkInspection(),
+    ninetyNineMinutes.volumes,
+    [containerId],
+  ));
+
+  const exactlyTwentyFourHours = safeCreatedContainerInspection();
+  exactlyTwentyFourHours.Created = new Date(nowMs - 24 * 60 * 60_000).toISOString();
+  const exactRecoveryChecks = validateDisposablePostgresContainerRequirements(
+    target,
+    containerId,
+    runId,
+    exactlyTwentyFourHours,
+    safeImageInspection(),
+    "stopped",
+    nowMs,
+    "recovery",
   );
+  assert.equal(exactRecoveryChecks.find((check) => check.code === "container-age-within-limit")?.passed, true);
+  assert.equal(exactRecoveryChecks.find((check) => check.code === "recovery-never-started")?.passed, true);
 
   const overTwentyFourHours = createAgedResources(24 * 60 * 60_000 + 1);
   assert.throws(() => assertRecovery(
@@ -675,6 +734,16 @@ test("recovery age policy admits only owned never-started containers up to 24 ho
       container.State.StartedAt = new Date(nowMs - 10_000).toISOString();
     },
   ];
+  const restartDoesNotResetAge = createAgedResources(99 * 60_000);
+  restartDoesNotResetAge.container.RestartCount = 1;
+  restartDoesNotResetAge.container.State.StartedAt = new Date(nowMs - 10_000).toISOString();
+  assert.throws(() => assertRecovery(
+    restartDoesNotResetAge.container,
+    safeImageInspection(),
+    safeCreatedNetworkInspection(),
+    restartDoesNotResetAge.volumes,
+  ), /disposable-instance requirements/);
+
   for (const mutate of lifecycleFailures) {
     const aged = createAgedResources(99 * 60_000);
     mutate(aged.container);
@@ -1448,6 +1517,79 @@ test("pinned PostgreSQL image accepts only the approved digest and exact officia
   }
 });
 
+test("raw Docker JSON single-object parser fails closed", () => {
+  assert.deepEqual(parseDockerJsonSingle([{"Config": {}}]), { Config: {} });
+  for (const value of [[], [{}, {}], null, 1, "object", {}, [null], ["x"]]) {
+    assert.throws(() => parseDockerJsonSingle(value), /container isolation could not be verified/);
+  }
+});
+
+test("Docker metadata trust boundary preserves empty and legitimate nonempty values", () => {
+  assert.doesNotThrow(() => assertDockerMetadataConfig({ User: "", WorkingDir: "" }, "fixture"));
+  assert.doesNotThrow(() => assertDockerMetadataConfig({ User: "1000:1000", WorkingDir: "/workspace" }, "fixture"));
+  for (const config of [
+    {},
+    { User: "", WorkingDir: undefined },
+    { User: null, WorkingDir: "" },
+    { User: "", WorkingDir: null },
+    { User: 1000, WorkingDir: "" },
+    { User: "", WorkingDir: 1 },
+  ]) {
+    assert.throws(() => assertDockerMetadataConfig(config, "fixture"), /metadata is absent or malformed/);
+  }
+  assert.throws(() => assertDockerMetadataConfig(null, "fixture"), /metadata is malformed/);
+});
+
+test("container user and working directory predicates require matching strings", () => {
+  const checks = validateDisposablePostgresContainerRequirements(
+    target, containerId, runId, safeContainerInspection(), safeImageInspection(), "running", Date.now(),
+  );
+  const userCheck = checks.find((check) => check.code === "container-user")!;
+  const workingDirCheck = checks.find((check) => check.code === "container-working-directory")!;
+  const emptyContainer = safeContainerInspection();
+  const emptyImage = safeImageInspection();
+  emptyContainer.Config.User = "";
+  emptyImage.Config.User = "";
+  emptyContainer.Config.WorkingDir = "";
+  emptyImage.Config.WorkingDir = "";
+  assert.equal(validateDisposablePostgresContainerRequirements(target, containerId, runId, emptyContainer, emptyImage, "running", Date.now()).find((check) => check.code === userCheck.code)?.passed, true);
+  assert.equal(validateDisposablePostgresContainerRequirements(target, containerId, runId, emptyContainer, emptyImage, "running", Date.now()).find((check) => check.code === workingDirCheck.code)?.passed, true);
+
+  const nonemptyContainer = safeContainerInspection();
+  const nonemptyImage = safeImageInspection();
+  nonemptyContainer.Config.User = "1000:1000";
+  nonemptyImage.Config.User = "1000:1000";
+  nonemptyContainer.Config.WorkingDir = "/workspace";
+  nonemptyImage.Config.WorkingDir = "/workspace";
+  assert.equal(validateDisposablePostgresContainerRequirements(target, containerId, runId, nonemptyContainer, nonemptyImage, "running", Date.now()).find((check) => check.code === userCheck.code)?.passed, true);
+  assert.equal(validateDisposablePostgresContainerRequirements(target, containerId, runId, nonemptyContainer, nonemptyImage, "running", Date.now()).find((check) => check.code === workingDirCheck.code)?.passed, true);
+
+  for (const mutate of [
+    (container: DockerContainerInspection, image: DockerImageInspection) => { container.Config.User = undefined; image.Config.User = undefined; },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { container.Config.User = undefined; image.Config.User = ""; },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "User", null); Reflect.set(image.Config, "User", null); },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "User", 1); Reflect.set(image.Config, "User", 1); },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "User", {}); Reflect.set(image.Config, "User", {}); },
+  ]) {
+    const container = safeContainerInspection();
+    const image = safeImageInspection();
+    mutate(container, image);
+    assert.equal(validateDisposablePostgresContainerRequirements(target, containerId, runId, container, image, "running", Date.now()).find((check) => check.code === userCheck.code)?.passed, false);
+  }
+  for (const mutate of [
+    (container: DockerContainerInspection, image: DockerImageInspection) => { container.Config.WorkingDir = undefined; image.Config.WorkingDir = undefined; },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { container.Config.WorkingDir = ""; image.Config.WorkingDir = undefined; },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "WorkingDir", null); Reflect.set(image.Config, "WorkingDir", null); },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "WorkingDir", 1); Reflect.set(image.Config, "WorkingDir", 1); },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "WorkingDir", {}); Reflect.set(image.Config, "WorkingDir", {}); },
+  ]) {
+    const container = safeContainerInspection();
+    const image = safeImageInspection();
+    mutate(container, image);
+    assert.equal(validateDisposablePostgresContainerRequirements(target, containerId, runId, container, image, "running", Date.now()).find((check) => check.code === workingDirCheck.code)?.passed, false);
+  }
+});
+
 test("container entrypoint and command exactly match the pinned official PostgreSQL image", () => {
   assert.doesNotThrow(() => assertSafeContainer());
 
@@ -1655,6 +1797,53 @@ test("per-run volume attestation requires exact labels and a mount covering PGDA
   const invalidMount = safeContainerInspection();
   invalidMount.Mounts[0]!.Destination = "/var/lib/postgresql/18/elsewhere";
   assert.throws(() => assertSafeContainer(invalidMount), /fresh, run-owned/);
+});
+
+test("identity SQL returns a mask-free IPv4 server address", async () => {
+  let identityQuery = "";
+  let ended = false;
+  const fakePool = {
+    async query(queryText: string) {
+      if (queryText.includes("WITH RECURSIVE inherited_roles")) {
+        identityQuery = queryText;
+        return { rows: [safeDatabaseIdentity()] };
+      }
+      if (queryText.includes("has_database_privilege")) {
+        return { rows: safeDatabaseAccess() };
+      }
+      throw new Error("unexpected query");
+    },
+    async end() {
+      ended = true;
+    },
+  };
+  await verifyDisposablePostgresDatabase(
+    target,
+    containerProof,
+    { requireEmpty: false },
+    () => fakePool,
+  );
+  assert.match(identityQuery, /host\(inet_server_addr\(\)\)/);
+  assert.doesNotMatch(identityQuery, /inet_server_addr\(\)::text/);
+  assert.equal(ended, true);
+});
+
+test("database identity requires exact durable credential expiry", () => {
+  const identity = safeDatabaseIdentity();
+  const expected = new Date(identity.credential_expiry!.getTime()).toISOString();
+  assert.doesNotThrow(() => assertPostgresDatabaseIdentity(
+    { ...target, credentialExpiry: expected }, containerProof, identity,
+ ));
+  assert.throws(() => assertPostgresDatabaseIdentity(
+    { ...target, credentialExpiry: new Date(identity.credential_expiry!.getTime() + 1_000).toISOString() },
+    containerProof,
+    identity,
+  ), /identity or test-only role privileges are unsafe/);
+  assert.throws(() => assertPostgresDatabaseIdentity(
+    { ...target, credentialExpiry: expected },
+    containerProof,
+    { ...identity, credential_expiry: new Date(Date.now() - 1_000) },
+  ), /identity or test-only role privileges are unsafe/);
 });
 
 test("database identity requires the verified container address and a dedicated least-privilege role", () => {

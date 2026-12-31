@@ -368,6 +368,8 @@ function createCompleteProtectedFixture() {
         provider: "private-file",
         referenceId: `connection-${target.runId}`,
       },
+      credentialLifecycleOriginAt: updatedAt,
+      credentialExpiry: new Date(Date.parse(updatedAt) + 24 * 60 * 60 * 1000).toISOString(),
       ...timestamps,
     };
   });
@@ -434,6 +436,8 @@ function createCompleteProtectedFixture() {
         provider: "private-file",
         referenceId: `connection-${target.runId}`,
       },
+      credentialLifecycleOriginAt: updatedAt,
+      credentialExpiry: new Date(Date.parse(updatedAt) + 24 * 60 * 60 * 1000).toISOString(),
     })),
   };
   for (const [name, value] of [
@@ -526,6 +530,8 @@ function makeTarget(runId: string, databaseName: string): {
       `postgresql://cyber_test_role:${password}@${networkAlias}:5432/${databaseName}`,
       "CYBERCONNECT_PG_TEST_DATABASE_URL",
       networkAlias,
+      undefined,
+      new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
     ),
     containerId: runId === integrationRunId
       ? integrationContainerId
@@ -933,6 +939,124 @@ function writeFixtureFile(root: string, relativePath: string, content: string): 
   writeFileSync(file, content);
 }
 
+test("existing-state credential expiry is stable and rejects expired, malformed or extended values", async (t) => {
+  const { stateDirectory, secretDirectories } = createCompleteProtectedFixture();
+  t.after(() => {
+    rmSync(stateDirectory, { recursive: true, force: true });
+    for (const secretDirectory of secretDirectories) rmSync(secretDirectory, { recursive: true, force: true });
+  });
+  const secretStatePath = join(stateDirectory, "secret-state.json");
+  const previous = process.env.CYBERCONNECT_PG_TEST_SECRET_STATE;
+  process.env.CYBERCONNECT_PG_TEST_SECRET_STATE = secretStatePath;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CYBERCONNECT_PG_TEST_SECRET_STATE;
+    else process.env.CYBERCONNECT_PG_TEST_SECRET_STATE = previous;
+  });
+  const mountInspector = { async inspectMount(path: string) { return path.startsWith("/dev/shm")
+    ? { target: "/dev/shm", filesystemType: "tmpfs", options: ["rw", "nosuid", "nodev"] }
+    : { target: "/", filesystemType: "overlay", options: ["rw", "nosuid", "nodev"] }; } };
+  const first = await loadPostgresTarget("integration", mountInspector);
+  const second = await loadPostgresTarget("integration", mountInspector);
+  assert.equal(first.target.credentialExpiry, second.target.credentialExpiry);
+
+  const state = JSON.parse(readFileSync(secretStatePath, "utf8")) as { targets: Array<Record<string, unknown>> };
+  const originalOrigin = state.targets[0]!.credentialLifecycleOriginAt as string;
+  const originalExpiry = state.targets[0]!.credentialExpiry as string;
+  state.targets[0]!.credentialExpiry = new Date(Date.parse(originalOrigin) + 25 * 60 * 60 * 1000).toISOString();
+  writeFileSync(secretStatePath, JSON.stringify(state));
+  await assert.rejects(() => loadPostgresTarget("integration", mountInspector), /credential lifecycle metadata is missing or inconsistent/);
+
+  state.targets[0]!.credentialExpiry = "not-a-date";
+  writeFileSync(secretStatePath, JSON.stringify(state));
+  await assert.rejects(() => loadPostgresTarget("integration", mountInspector), /Protected secret state manifest is malformed/);
+
+  state.targets[0]!.credentialLifecycleOriginAt = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  state.targets[0]!.credentialExpiry = new Date(Date.parse(state.targets[0]!.credentialLifecycleOriginAt as string) + 24 * 60 * 60 * 1000).toISOString();
+  writeFileSync(secretStatePath, JSON.stringify(state));
+  await assert.rejects(() => loadPostgresTarget("integration", mountInspector), /credential lifecycle metadata is missing or inconsistent/);
+
+  delete state.targets[0]!.credentialLifecycleOriginAt;
+  state.targets[0]!.credentialExpiry = originalExpiry;
+  writeFileSync(secretStatePath, JSON.stringify(state));
+  await assert.rejects(() => loadPostgresTarget("integration", mountInspector), /credential lifecycle metadata is missing or inconsistent/);
+});
+
+test("cross-manifest credential lifecycle consistency rejects missing, shifted, interrupted and expired state", async (t) => {
+  const { stateDirectory, secretDirectories } = createCompleteProtectedFixture();
+  t.after(() => {
+    rmSync(stateDirectory, { recursive: true, force: true });
+    for (const secretDirectory of secretDirectories) rmSync(secretDirectory, { recursive: true, force: true });
+  });
+  const secretStatePath = join(stateDirectory, "secret-state.json");
+  const bootstrapStatePath = join(stateDirectory, "bootstrap-state.json");
+  const previous = process.env.CYBERCONNECT_PG_TEST_SECRET_STATE;
+  process.env.CYBERCONNECT_PG_TEST_SECRET_STATE = secretStatePath;
+  t.after(() => {
+    if (previous === undefined) delete process.env.CYBERCONNECT_PG_TEST_SECRET_STATE;
+    else process.env.CYBERCONNECT_PG_TEST_SECRET_STATE = previous;
+  });
+  const mountInspector = { async inspectMount(path: string) { return path.startsWith("/dev/shm")
+    ? { target: "/dev/shm", filesystemType: "tmpfs", options: ["rw", "nosuid", "nodev"] }
+    : { target: "/", filesystemType: "overlay", options: ["rw", "nosuid", "nodev"] }; } };
+  const load = () => loadPostgresTarget("integration", mountInspector);
+  await load();
+
+  const secret = JSON.parse(readFileSync(secretStatePath, "utf8")) as { targets: Array<Record<string, unknown>> };
+  const bootstrap = JSON.parse(readFileSync(bootstrapStatePath, "utf8")) as { targets: Array<Record<string, unknown>> };
+  const originalOrigin = secret.targets[0]!.credentialLifecycleOriginAt as string;
+  const originalExpiry = secret.targets[0]!.credentialExpiry as string;
+  const restore = () => {
+    secret.targets[0]!.credentialLifecycleOriginAt = originalOrigin;
+    secret.targets[0]!.credentialExpiry = originalExpiry;
+    bootstrap.targets[0]!.credentialLifecycleOriginAt = originalOrigin;
+    bootstrap.targets[0]!.credentialExpiry = originalExpiry;
+    writeFileSync(secretStatePath, JSON.stringify(secret));
+    writeFileSync(bootstrapStatePath, JSON.stringify(bootstrap));
+  };
+
+  delete secret.targets[0]!.credentialExpiry;
+  writeFileSync(secretStatePath, JSON.stringify(secret));
+  await assert.rejects(load, /credential lifecycle metadata is missing or inconsistent/);
+  restore();
+
+  delete bootstrap.targets[0]!.credentialLifecycleOriginAt;
+  writeFileSync(bootstrapStatePath, JSON.stringify(bootstrap));
+  await assert.rejects(load, /credential lifecycle metadata is missing or inconsistent/);
+  restore();
+
+  secret.targets[0]!.credentialExpiry = new Date(Date.parse(originalExpiry) + 60_000).toISOString();
+  writeFileSync(secretStatePath, JSON.stringify(secret));
+  await assert.rejects(load, /credential lifecycle metadata is missing or inconsistent/);
+  restore();
+
+  secret.targets[0]!.credentialLifecycleOriginAt = new Date(Date.parse(originalOrigin) + 60_000).toISOString();
+  writeFileSync(secretStatePath, JSON.stringify(secret));
+  await assert.rejects(load, /credential lifecycle metadata is missing or inconsistent/);
+  restore();
+
+  secret.targets[0]!.credentialLifecycleOriginAt = new Date(Date.parse(originalOrigin) + 60_000).toISOString();
+  secret.targets[0]!.credentialExpiry = new Date(Date.parse(originalExpiry) + 60_000).toISOString();
+  writeFileSync(secretStatePath, JSON.stringify(secret));
+  await assert.rejects(load, /credential lifecycle metadata is missing or inconsistent/);
+  restore();
+
+  delete secret.targets[0]!.credentialLifecycleOriginAt;
+  delete secret.targets[0]!.credentialExpiry;
+  writeFileSync(secretStatePath, JSON.stringify(secret));
+  await assert.rejects(load, /credential lifecycle metadata is missing or inconsistent/);
+  restore();
+
+  const expiredOrigin = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+  const expiredExpiry = new Date(Date.parse(expiredOrigin) + 24 * 60 * 60 * 1000).toISOString();
+  secret.targets[0]!.credentialLifecycleOriginAt = expiredOrigin;
+  secret.targets[0]!.credentialExpiry = expiredExpiry;
+  bootstrap.targets[0]!.credentialLifecycleOriginAt = expiredOrigin;
+  bootstrap.targets[0]!.credentialExpiry = expiredExpiry;
+  writeFileSync(secretStatePath, JSON.stringify(secret));
+  writeFileSync(bootstrapStatePath, JSON.stringify(bootstrap));
+  await assert.rejects(load, /credential lifecycle metadata is invalid or expired/);
+});
+
 test("source staging excludes credential files and private configuration directories", () => {
   const parent = mkdtempSync(join(tmpdir(), "postgres-stage-sensitive-test-"));
   const source = join(parent, "repository");
@@ -1161,6 +1285,27 @@ test("runner create args use the pinned image and isolated read-only configurati
     assert.throws(
       () => buildPostgresRunnerWorkloadExecArguments("short-id", "preflight"),
       /full verified container ID/,
+    );
+  } finally {
+    workspace.workspace.cleanup();
+  }
+});
+
+test("runner execution rejects missing expected credential expiry", async () => {
+  const workspace = createWorkspace();
+  const fake = makeFakeAdapter(workspace.workspace);
+  try {
+    await assert.rejects(
+      runPostgresTestRunner(
+        { ...integration.target, credentialExpiry: undefined },
+        integrationProof,
+        "integration",
+        "preflight",
+        workspace.workspace,
+        true,
+        fake.adapter,
+      ),
+      /requires an exact expected credential expiry/,
     );
   } finally {
     workspace.workspace.cleanup();
