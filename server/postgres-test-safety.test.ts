@@ -1540,7 +1540,7 @@ test("Docker metadata trust boundary preserves empty and legitimate nonempty val
   assert.throws(() => assertDockerMetadataConfig(null, "fixture"), /metadata is malformed/);
 });
 
-test("container user and working directory predicates require matching strings", () => {
+test("container metadata matches explicit or omitted pinned image defaults", () => {
   const checks = validateDisposablePostgresContainerRequirements(
     target, containerId, runId, safeContainerInspection(), safeImageInspection(), "running", Date.now(),
   );
@@ -1578,7 +1578,7 @@ test("container user and working directory predicates require matching strings",
   }
   for (const mutate of [
     (container: DockerContainerInspection, image: DockerImageInspection) => { container.Config.WorkingDir = undefined; image.Config.WorkingDir = undefined; },
-    (container: DockerContainerInspection, image: DockerImageInspection) => { container.Config.WorkingDir = ""; image.Config.WorkingDir = undefined; },
+    (container: DockerContainerInspection, image: DockerImageInspection) => { container.Config.WorkingDir = "/tmp"; image.Config.WorkingDir = undefined; },
     (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "WorkingDir", null); Reflect.set(image.Config, "WorkingDir", null); },
     (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "WorkingDir", 1); Reflect.set(image.Config, "WorkingDir", 1); },
     (container: DockerContainerInspection, image: DockerImageInspection) => { Reflect.set(container.Config, "WorkingDir", {}); Reflect.set(image.Config, "WorkingDir", {}); },
@@ -1587,6 +1587,86 @@ test("container user and working directory predicates require matching strings",
     const image = safeImageInspection();
     mutate(container, image);
     assert.equal(validateDisposablePostgresContainerRequirements(target, containerId, runId, container, image, "running", Date.now()).find((check) => check.code === workingDirCheck.code)?.passed, false);
+  }
+});
+
+test("pinned image metadata permits omitted defaults but rejects malformed values", () => {
+  for (const config of [
+    {},
+    { User: "" },
+    { WorkingDir: "" },
+    { User: "", WorkingDir: "" },
+    { User: "postgres", WorkingDir: "/workspace" },
+  ]) {
+    assert.doesNotThrow(() =>
+      assertDockerMetadataConfig(config, "image", true)
+    );
+  }
+
+  for (const invalid of [null, 1, {}, [], true]) {
+    for (const field of ["User", "WorkingDir"]) {
+      assert.throws(() =>
+        assertDockerMetadataConfig({ [field]: invalid }, "image", true),
+        /metadata is absent or malformed/,
+      );
+    }
+  }
+
+  for (const config of [null, [], 1, "invalid"]) {
+    assert.throws(() =>
+      assertDockerMetadataConfig(config, "image", true),
+      /metadata is malformed/,
+    );
+  }
+
+  assert.throws(() =>
+    assertDockerMetadataConfig({}, "container"),
+    /metadata is absent or malformed/,
+  );
+});
+
+test("live Docker omitted image defaults match explicit empty container metadata", () => {
+  const container = safeContainerInspection();
+  const image = safeImageInspection();
+
+  container.Config.User = "";
+  container.Config.WorkingDir = "";
+  delete image.Config.User;
+  delete image.Config.WorkingDir;
+
+  assert.doesNotThrow(() =>
+    assertSafeContainer(container, undefined, undefined, undefined, image)
+  );
+
+  for (const field of ["User", "WorkingDir"] as const) {
+    for (const invalid of [undefined, null, 1, {}, [], true]) {
+      const invalidContainer = safeContainerInspection();
+      Reflect.set(invalidContainer.Config, field, invalid);
+
+      assert.throws(() =>
+        assertSafeContainer(invalidContainer, undefined, undefined, undefined, image),
+        /disposable-instance requirements/,
+      );
+    }
+
+    for (const invalid of [null, 1, {}, [], true]) {
+      const invalidImage = safeImageInspection();
+      Reflect.set(invalidImage.Config, field, invalid);
+
+      assert.throws(() =>
+        assertSafeContainer(container, undefined, undefined, undefined, invalidImage),
+        /disposable-instance requirements/,
+      );
+    }
+
+    const overriddenContainer = safeContainerInspection();
+    overriddenContainer.Config[field] =
+      field === "User" ? "root" : "/tmp";
+
+    assert.throws(() =>
+      assertSafeContainer(overriddenContainer, undefined, undefined, undefined, image),
+      /disposable-instance requirements/,
+    );
   }
 });
 

@@ -705,12 +705,19 @@ function dockerJson<T>(args: string[]): T {
   }
 }
 
-export function assertDockerMetadataConfig(config: unknown, label: string): void {
+export function assertDockerMetadataConfig(
+  config: unknown,
+  label: string,
+  allowOmittedImageDefaults = false,
+): void {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`${label} Docker metadata is malformed`);
   }
   const metadata = config as Record<string, unknown>;
-  if (typeof metadata.User !== "string" || typeof metadata.WorkingDir !== "string") {
+  const validField = (value: unknown): boolean =>
+    typeof value === "string" ||
+    (allowOmittedImageDefaults && value === undefined);
+  if (!validField(metadata.User) || !validField(metadata.WorkingDir)) {
     throw new Error(`${label} Docker metadata is absent or malformed`);
   }
 }
@@ -1541,16 +1548,18 @@ export function validateDisposablePostgresContainerRequirements(
   addCheck(
     "container-user",
     () => typeof container.Config.User === "string" &&
-      typeof image.Config.User === "string" &&
-      container.Config.User === image.Config.User,
+      (image.Config.User === undefined ||
+        typeof image.Config.User === "string") &&
+      container.Config.User === (image.Config.User ?? ""),
     "Container user matches the pinned image default.",
     "Container user is absent or overrides the pinned image default.",
   );
   addCheck(
     "container-working-directory",
     () => typeof container.Config.WorkingDir === "string" &&
-      typeof image.Config.WorkingDir === "string" &&
-      container.Config.WorkingDir === image.Config.WorkingDir,
+      (image.Config.WorkingDir === undefined ||
+        typeof image.Config.WorkingDir === "string") &&
+      container.Config.WorkingDir === (image.Config.WorkingDir ?? ""),
     "Container working directory matches the pinned image default.",
     "Container working directory is absent or overrides the pinned image default.",
   );
@@ -1894,7 +1903,7 @@ export function inspectDisposablePostgresContainer(
     container.Image,
   ]);
   assertDockerMetadataConfig(container.Config, "Disposable PostgreSQL container");
-  assertDockerMetadataConfig(image?.Config, "Pinned PostgreSQL image");
+  assertDockerMetadataConfig(image?.Config, "Pinned PostgreSQL image", true);
   const networkId = Object.values(container.NetworkSettings.Networks ?? {})[0]?.NetworkID;
   if (!image || !networkId) {
     throw new Error("Disposable PostgreSQL container isolation could not be verified");
