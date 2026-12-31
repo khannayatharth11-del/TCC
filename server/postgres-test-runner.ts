@@ -87,6 +87,7 @@ function readRunnerTarget(): {
     connectionString,
     "CYBERCONNECT_POSTGRES_RUNNER_DATABASE_URL",
     networkAlias,
+    runId,
   );
   if (
     process.env.DATABASE_URL !== target.connectionString ||

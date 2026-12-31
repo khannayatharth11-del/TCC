@@ -39,12 +39,14 @@ import {
   disposablePostgresVolumeName,
   disposablePostgresNetworkAlias,
   validateDisposablePostgresContainerRequirements,
+  verifyDisposablePostgresDatabase,
   hasNoPublishedDockerPorts,
   redactPostgresSecrets,
   runOnlyAfterSafetyPreflight,
   withPostgresRunnerCleanup,
   type DockerContainerInspection,
   type DockerImageInspection,
+  type DockerVolumeInspection,
   type DisposablePostgresContainerProof,
   type PostgresCatalogInventory,
   type PostgresDatabaseIdentity,
@@ -125,7 +127,6 @@ function safeDatabaseIdentity(): PostgresDatabaseIdentity {
     authenticated_role_oid: "16385",
     server_address: "172.30.0.2",
     server_port: 5432,
-    data_directory: pinnedPostgresDataDirectory,
     server_version_num: 180007,
     database_oid: "16384",
     is_database_owner: true,
@@ -148,7 +149,7 @@ function safeDatabaseAccess(): PostgresDatabaseAccess[] {
       database_name: "template1",
       is_template: true,
       allows_connections: true,
-      can_connect: true,
+      can_connect: false,
     },
     {
       database_oid: "4",
@@ -162,7 +163,7 @@ function safeDatabaseAccess(): PostgresDatabaseAccess[] {
       database_name: "postgres",
       is_template: false,
       allows_connections: true,
-      can_connect: true,
+      can_connect: false,
     },
     {
       database_oid: "16384",
@@ -255,7 +256,7 @@ function safeCreatedNetworkInspection() {
   return { ...safeNetworkInspection(), Containers: {} };
 }
 
-function safeVolumeInspection() {
+function safeVolumeInspection(): DockerVolumeInspection[] {
   return [{
     Name: volumeName,
     Driver: "local",
@@ -516,6 +517,11 @@ test("shared disposable-container requirement checks identify each failed predic
     { code: "container-entrypoint", mutate: (container) => { container.Config.Entrypoint = ["sh"]; } },
     { code: "image-command", mutate: (_container, image) => { image.Config.Cmd = ["sleep"]; } },
     { code: "container-command", mutate: (container) => { container.Config.Cmd = ["sleep"]; } },
+    { code: "container-user", mutate: (container) => { container.Config.User = "postgres"; } },
+    {
+      code: "container-working-directory",
+      mutate: (container) => { container.Config.WorkingDir = "/tmp"; },
+    },
     {
       code: "container-environment",
       mutate: (container) => { container.Config.Env = [...(container.Config.Env ?? []), "POSTGRES_PASSWORD=do-not-show"]; },
@@ -1068,19 +1074,43 @@ test("runner network attestation permits exactly one expected internal network",
     { database: { NetworkID: "network-id", IPAddress: "172.30.0.3" } },
     "network-id",
   ));
-  for (const attachedNetworks of [
+  const invalidAttachments: NonNullable<DockerContainerInspection["NetworkSettings"]["Networks"]>[] = [
     {
       database: { NetworkID: "network-id", IPAddress: "172.30.0.3" },
       unexpected: { NetworkID: "external-network", IPAddress: "192.168.10.2" },
     },
     { external: { NetworkID: "external-network", IPAddress: "192.168.10.2" } },
     { database: { NetworkID: "network-id", IPAddress: "172.30.0.3", IPv6Address: "fd00::2/64" } },
-  ]) {
+  ];
+  for (const attachedNetworks of invalidAttachments) {
     assert.throws(
       () => assertPostgresRunnerNetworkAttachments(attachedNetworks, "network-id"),
       /additional or missing PostgreSQL runner runtime endpoint|runtime network identity mismatch|Unexpected IPv6 PostgreSQL runner runtime endpoint/,
     );
   }
+});
+
+test("runner accepts generated credentials only for the exact attested database, role and alias", async () => {
+  const { parseDisposablePostgresTarget: parse, disposablePostgresNetworkAlias: alias } =
+    await import("./postgres-test-safety");
+  const id = "12345678-1234-4123-8123-123456789abc";
+  const other = "22345678-1234-4123-8123-123456789abc";
+  const suffix = id.replace(/-/g, "");
+  const db = "cyberconnect_test_" + suffix;
+  const role = "cyberconnect_app_" + suffix;
+  const host = alias(id);
+  const url = (name: string, user: string, hostname = host, password = "DummyOnly0123456789abcdefGHIJKLMN") =>
+    `postgresql://${user}:${password}@${hostname}:5432/${name}`;
+  assert.equal(parse(url(db, role), "TEST", host, id).databaseName, db);
+  assert.throws(() => parse(url(db, role), "TEST", host));
+  assert.throws(() => parse(url(db, role), "TEST", host, other));
+  assert.throws(() => parse(url(db, role, alias(other)), "TEST", alias(other), id));
+  assert.throws(() => parse(url(db + "x", role), "TEST", host, id));
+  assert.throws(() => parse(url(db, role + "x"), "TEST", host, id));
+  assert.throws(() => parse(url(db, "app_test"), "TEST", host, id));
+  assert.throws(() => parse(url("app_test", role), "TEST", host, id));
+  assert.throws(() => parse(url(db, role, host, "short"), "TEST", host, id));
+  assert.doesNotThrow(() => parse(url("app_test", "app_test"), "TEST", host, id));
 });
 
 test("created runner attestation requires database-only active membership and no unrelated configuration", () => {
@@ -1278,7 +1308,7 @@ test("runner is denied Docker access and privileged capabilities", () => {
 
 test("runner rejects device requests and device allocations", () => {
   const safeHostConfig = safeContainerInspection().HostConfig;
-  for (const deviceRequests of [null, []] as const) {
+  for (const deviceRequests of [null, []]) {
     assert.doesNotThrow(() =>
       assertPostgresRunnerDeviceIsolation({ ...safeHostConfig, DeviceRequests: deviceRequests })
     );
@@ -1459,6 +1489,31 @@ test("container entrypoint and command exactly match the pinned official Postgre
   );
 });
 
+test("container user and working directory cannot override pinned image defaults", () => {
+  assert.doesNotThrow(() => assertSafeContainer());
+
+  const userOverride = safeContainerInspection();
+  userOverride.Config.User = "postgres";
+  assert.throws(
+    () => assertSafeContainer(userOverride),
+    /disposable-instance requirements/,
+  );
+
+  const workingDirectoryOverride = safeContainerInspection();
+  workingDirectoryOverride.Config.WorkingDir = "/tmp";
+  assert.throws(
+    () => assertSafeContainer(workingDirectoryOverride),
+    /disposable-instance requirements/,
+  );
+
+  const imageDefaultMismatch = safeImageInspection();
+  imageDefaultMismatch.Config.User = "postgres";
+  assert.throws(
+    () => assertSafeContainer(undefined, undefined, undefined, undefined, imageDefaultMismatch),
+    /disposable-instance requirements/,
+  );
+});
+
 test("PGDATA must be unique, absolute, normalized, under the approved root, and match the pinned image", () => {
   assert.equal(
     parsePostgresDataDirectory(
@@ -1628,6 +1683,20 @@ test("database identity requires the verified container address and a dedicated 
     }),
     /identity or test-only role privileges are unsafe/,
   );
+  for (const unsafePrivileges of [
+    { is_superuser: true },
+    { can_create_database: true },
+    { can_replicate: true },
+    { bypasses_rls: true },
+  ]) {
+    assert.throws(
+      () => assertPostgresDatabaseIdentity(target, containerProof, {
+        ...safeDatabaseIdentity(),
+        ...unsafePrivileges,
+      }),
+      /identity or test-only role privileges are unsafe/,
+    );
+  }
   assert.throws(
     () => assertPostgresDatabaseIdentity(target, containerProof, {
       ...safeDatabaseIdentity(),
@@ -1635,16 +1704,207 @@ test("database identity requires the verified container address and a dedicated 
     }),
     /identity or test-only role privileges are unsafe/,
   );
-  for (const dataDirectory of [null, "", "relative/path", "/var/lib/postgresql/other"]) {
+  assert.throws(
+    () => assertPostgresDatabaseIdentity(target, containerProof, {
+      ...safeDatabaseIdentity(),
+      database_name: "another_database",
+    }),
+    /identity or test-only role privileges are unsafe/,
+  );
+  for (const badProof of [
+    { ...containerProof, containerId: "not-a-container-id" },
+    { ...containerProof, clusterIdentity: undefined },
+    { ...containerProof, networkAlias: "another-postgres" },
+    { ...containerProof, volumeName: "another-volume" },
+    { ...containerProof, imageDigest: "f".repeat(64) },
+    { ...containerProof, dataDirectory: "../unknown" },
+  ]) {
     assert.throws(
-      () => assertPostgresDatabaseIdentity(target, containerProof, {
-        ...safeDatabaseIdentity(),
-        data_directory: dataDirectory,
-      }),
+      () => assertPostgresDatabaseIdentity(target, badProof, safeDatabaseIdentity()),
       /identity or test-only role privileges are unsafe/,
-      `server data directory ${String(dataDirectory)} must match the independently attested PGDATA`,
     );
   }
+  assert.throws(
+    () => assertPostgresDatabaseIdentity(target, containerProof, {
+      ...safeDatabaseIdentity(),
+      server_port: 5433,
+    }),
+    /identity or test-only role privileges are unsafe/,
+  );
+});
+
+test("PostgreSQL 18 identity preflight avoids restricted data_directory while retaining host binding", async () => {
+  const queries: string[] = [];
+  const fakePool = {
+    async query(queryText: string) {
+      queries.push(queryText);
+      if (queryText.includes("WITH RECURSIVE inherited_roles")) {
+        return { rows: [safeDatabaseIdentity()] };
+      }
+      if (queryText.includes("has_database_privilege")) {
+        return { rows: safeDatabaseAccess() };
+      }
+      throw new Error("unexpected test query");
+    },
+    async end() {},
+  };
+  const identity = await verifyDisposablePostgresDatabase(
+    target,
+    containerProof,
+    { requireEmpty: false },
+    () => fakePool,
+  );
+  assert.equal(identity.databaseName, target.databaseName);
+  assert.match(queries[0] ?? "", /inet_server_addr\(\).*inet_server_port\(\)/s);
+  assert.doesNotMatch(queries[0] ?? "", /data_directory|pg_control_system/i);
+});
+
+test("preflight reports bounded SQLSTATE diagnostics and fails closed on catalog errors", async () => {
+  const secretDetail = "permission denied for secret=do-not-print";
+  let queryCount = 0;
+  const fakePool = {
+    async query(queryText: string) {
+      queryCount += 1;
+      if (queryText.includes("WITH RECURSIVE inherited_roles")) {
+        return { rows: [safeDatabaseIdentity()] };
+      }
+      if (queryText.includes("has_database_privilege")) {
+        return { rows: safeDatabaseAccess() };
+      }
+      const error = new Error(secretDetail) as Error & { code: string };
+      error.code = "42501";
+      throw error;
+    },
+    async end() {},
+  };
+  await assert.rejects(
+    verifyDisposablePostgresDatabase(
+      target,
+      containerProof,
+      { requireEmpty: true },
+      () => fakePool,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /catalog emptiness.*SQLSTATE: 42501; category: permission-denied/);
+      assert.equal(error.message.includes(secretDetail), false);
+      assert.equal(error.message.includes("do-not-print"), false);
+      return true;
+    },
+  );
+  assert.equal(queryCount, 3);
+});
+
+test("restricted data_directory SQLSTATE classification never exposes PostgreSQL diagnostics", async () => {
+  const secretDetail = 'permission denied to examine "data_directory"; password=do-not-print';
+  const fakePool = {
+    async query() {
+      const error = new Error(secretDetail) as Error & { code: string };
+      error.code = "42501";
+      throw error;
+    },
+    async end() {},
+  };
+  await assert.rejects(
+    verifyDisposablePostgresDatabase(
+      target,
+      containerProof,
+      { requireEmpty: false },
+      () => fakePool,
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /instance identity.*SQLSTATE: 42501; category: restricted-data-directory/);
+      assert.equal(error.message.includes(secretDetail), false);
+      assert.equal(error.message.includes("do-not-print"), false);
+      return true;
+    },
+  );
+});
+
+test("every SQL preflight stage returns only bounded SQLSTATE diagnostics", async () => {
+  const scenarios = [
+    ["instance identity", (queryText: string) => queryText.includes("WITH RECURSIVE inherited_roles")],
+    ["database access boundaries", (queryText: string) => queryText.includes("has_database_privilege")],
+    ["catalog emptiness", (queryText: string) => queryText.includes("pg_namespace")],
+    ["role/database settings", (queryText: string) => queryText.includes("pg_db_role_setting")],
+  ] as const;
+  for (const [stage, shouldFail] of scenarios) {
+    const fakePool = {
+      async query(queryText: string) {
+        if (shouldFail(queryText)) {
+          const error = new Error("query detail contains password=do-not-print") as Error & {
+            code: string;
+          };
+          error.code = "42501";
+          throw error;
+        }
+        if (queryText.includes("WITH RECURSIVE inherited_roles")) {
+          return { rows: [safeDatabaseIdentity()] };
+        }
+        if (queryText.includes("has_database_privilege")) {
+          return { rows: safeDatabaseAccess() };
+        }
+        if (queryText.includes("pg_namespace")) {
+          return { rows: [emptyInventory()] };
+        }
+        return { rows: [] };
+      },
+      async end() {},
+    };
+    await assert.rejects(
+      verifyDisposablePostgresDatabase(
+        target,
+        containerProof,
+        { requireEmpty: true },
+        () => fakePool,
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, new RegExp(`${stage}.*SQLSTATE: 42501; category: permission-denied`));
+        assert.equal(error.message.includes("do-not-print"), false);
+        return true;
+      },
+    );
+  }
+});
+
+test("ambiguous identity and malformed catalog results cannot pass preflight", async () => {
+  const emptyIdentityPool = {
+    async query() { return { rows: [] }; },
+    async end() {},
+  };
+  await assert.rejects(
+    verifyDisposablePostgresDatabase(
+      target,
+      containerProof,
+      { requireEmpty: false },
+      () => emptyIdentityPool,
+    ),
+    /instance identity.*SQLSTATE: unavailable/,
+  );
+
+  const malformedCatalogPool = {
+    async query(queryText: string) {
+      if (queryText.includes("WITH RECURSIVE inherited_roles")) {
+        return { rows: [safeDatabaseIdentity()] };
+      }
+      if (queryText.includes("has_database_privilege")) {
+        return { rows: safeDatabaseAccess() };
+      }
+      return { rows: [{}] };
+    },
+    async end() {},
+  };
+  await assert.rejects(
+    verifyDisposablePostgresDatabase(
+      target,
+      containerProof,
+      { requireEmpty: true },
+      () => malformedCatalogPool,
+    ),
+    /catalog emptiness.*SQLSTATE: unavailable/,
+  );
 });
 
 test("target preflight rejects a changed cluster identity before database preflight", async () => {
@@ -1708,8 +1968,16 @@ test("database boundary permits only the verified target and exact PostgreSQL bu
   unexpectedBuiltin[2]!.database_oid = "16385";
   assert.throws(
     () => assertPostgresDatabaseAccessBoundary(target, "16384", unexpectedBuiltin),
-    /unexpected application databases|unexpected database identity/,
+    /unexpected application databases|unexpected database identity|cross-database CONNECT access/,
   );
+  for (const databaseOid of ["1", "5"]) {
+    const crossDatabaseGrant = safeDatabaseAccess();
+    crossDatabaseGrant.find((database) => database.database_oid === databaseOid)!.can_connect = true;
+    assert.throws(
+      () => assertPostgresDatabaseAccessBoundary(target, "16384", crossDatabaseGrant),
+      /cross-database CONNECT access/,
+    );
+  }
 });
 
 test("database boundary rejects direct, PUBLIC, and role-inherited access to application databases", () => {

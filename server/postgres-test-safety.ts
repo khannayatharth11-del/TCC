@@ -151,6 +151,8 @@ export interface DockerImageInspection {
     Cmd: string[] | null;
     Env: string[] | null;
     Volumes: Record<string, unknown> | null;
+    User?: string;
+    WorkingDir?: string;
   };
 }
 
@@ -266,7 +268,6 @@ export interface PostgresDatabaseIdentity {
   authenticated_role_oid: string;
   server_address: string;
   server_port: number;
-  data_directory: string | null;
   server_version_num: number;
   database_oid: string;
   is_database_owner: boolean;
@@ -329,6 +330,7 @@ export function parseDisposablePostgresTarget(
   connectionString: string | undefined,
   variableName: string,
   expectedNetworkAlias: string,
+  attestedRunId?: string,
 ): DisposablePostgresTarget {
   if (!connectionString) {
     throw new Error(`${variableName} must explicitly name a disposable PostgreSQL test database`);
@@ -384,11 +386,23 @@ export function parseDisposablePostgresTarget(
   if (!Number.isInteger(port) || port !== 5432) {
     throw new Error(`${variableName} must use PostgreSQL's internal port 5432`);
   }
-  if (!/^[a-z0-9][a-z0-9_-]*(?:_test|-test)$/i.test(databaseName)) {
-    throw new Error(`${variableName} database name must end in _test or -test`);
+  // Only the proof-checked runner can opt into provisioner-generated names.
+  const runId = attestedRunId === undefined ? undefined :
+    parseDisposableRunId(attestedRunId, "Attested PostgreSQL run ID");
+  if (runId !== undefined && expectedNetworkAlias !== disposablePostgresNetworkAlias(runId)) {
+    throw new Error(`${variableName} network alias does not match the attested run`);
   }
-  if (!username || !/(?:^|[_-])test(?:$|[_-])/i.test(username)) {
-    throw new Error(`${variableName} must use a dedicated test database role`);
+  const suffix = runId?.replace(/-/g, "");
+  const generatedPair = suffix !== undefined &&
+    databaseName === `cyberconnect_test_${suffix}` &&
+    username === `cyberconnect_app_${suffix}`;
+  if (!generatedPair) {
+    if (!/^[a-z0-9][a-z0-9_-]*(?:_test|-test)$/i.test(databaseName)) {
+      throw new Error(`${variableName} database name must end in _test or -test`);
+    }
+    if (!username || !/(?:^|[_-])test(?:$|[_-])/i.test(username)) {
+      throw new Error(`${variableName} must use a dedicated test database role`);
+    }
   }
   if (password.length < 32 || new Set(password).size < 16 || passwordClasses < 3) {
     throw new Error(`${variableName} must use a strong temporary test credential`);
@@ -1465,6 +1479,18 @@ export function validateDisposablePostgresContainerRequirements(
     "Container command does not match the pinned image.",
   );
   addCheck(
+    "container-user",
+    () => container.Config.User === image.Config.User,
+    "Container user matches the pinned image default.",
+    "Container user overrides the pinned image default.",
+  );
+  addCheck(
+    "container-working-directory",
+    () => container.Config.WorkingDir === image.Config.WorkingDir,
+    "Container working directory matches the pinned image default.",
+    "Container working directory overrides the pinned image default.",
+  );
+  addCheck(
     "container-environment",
     () => {
       assertPostgresContainerEnvironment(image.Config.Env, container.Config.Env);
@@ -1621,8 +1647,18 @@ function assertPostgresContainerState(
     check.code !== "devices" &&
     check.code !== "namespaces"
   );
-  if (checksWithAggregateFailure.some((check) => !check.passed)) {
-    throw new Error("PostgreSQL container does not meet the disposable-instance requirements");
+  const failedRequirementCodes = checksWithAggregateFailure
+    .filter((check) => !check.passed)
+    .map((check) =>
+      /^[a-z0-9-]{1,80}$/.test(check.code)
+        ? check.code
+        : "unclassified"
+    );
+
+  if (failedRequirementCodes.length > 0) {
+    throw new Error(
+      `PostgreSQL container does not meet the disposable-instance requirements (failed checks: ${failedRequirementCodes.join(", ")})`,
+    );
   }
   if (containerDataDirectory !== imageDataDirectory) {
     throw new Error("PostgreSQL container data directory does not match the pinned image");
@@ -1899,8 +1935,11 @@ export function assertPostgresDatabaseIdentity(
   containerProof: DisposablePostgresContainerProof,
   identity: PostgresDatabaseIdentity,
 ): VerifiedPostgresDatabase {
-  const credentialExpiry = identity.credential_expiry?.getTime() ?? Number.NaN;
+  const credentialExpiry = identity.credential_expiry instanceof Date
+    ? identity.credential_expiry.getTime()
+    : Number.NaN;
   if (
+    !isValidPostgresContainerProof(target, containerProof) ||
     !isValidPostgresClusterIdentity(containerProof.clusterIdentity) ||
     !isValidPostgresCatalogOid(identity.database_oid) ||
     identity.database_oid === "0" ||
@@ -1909,9 +1948,11 @@ export function assertPostgresDatabaseIdentity(
     identity.database_name !== target.databaseName ||
     identity.connected_role !== target.username ||
     identity.authenticated_role !== target.username ||
-    identity.data_directory !== containerProof.dataDirectory ||
+    typeof identity.server_address !== "string" ||
     !containerProof.containerAddresses.includes(identity.server_address) ||
-    Number(identity.server_port) !== containerProof.databasePort ||
+    typeof identity.server_port !== "number" ||
+    identity.server_port !== containerProof.databasePort ||
+    !Number.isInteger(identity.server_version_num) ||
     Math.floor(identity.server_version_num / 10000) !== 18 ||
     identity.is_database_owner !== true ||
     identity.can_login !== true ||
@@ -1920,8 +1961,8 @@ export function assertPostgresDatabaseIdentity(
     identity.can_create_role !== false ||
     identity.can_replicate !== false ||
     identity.bypasses_rls !== false ||
-    Number(identity.inherited_role_count) !== 0 ||
-    Number(identity.other_owned_database_count) !== 0 ||
+    identity.inherited_role_count !== 0 ||
+    identity.other_owned_database_count !== 0 ||
     !Number.isFinite(credentialExpiry) ||
     credentialExpiry <= Date.now()
   ) {
@@ -1941,6 +1982,30 @@ export function assertPostgresDatabaseIdentity(
     serverAddress: identity.server_address,
     serverPort: Number(identity.server_port),
   };
+}
+
+function isValidPostgresContainerProof(
+  target: DisposablePostgresTarget,
+  proof: DisposablePostgresContainerProof,
+): boolean {
+  let runId: string;
+  try {
+    runId = parseDisposableRunId(proof.runId, "Host-attested PostgreSQL run ID");
+    parsePostgresDataDirectory([`PGDATA=${proof.dataDirectory}`], "Host-attested PostgreSQL container");
+  } catch {
+    return false;
+  }
+  return /^[a-f0-9]{64}$/i.test(proof.containerId) &&
+    proof.volumeName === disposablePostgresVolumeName(runId) &&
+    proof.networkId.length > 0 &&
+    proof.networkName.length > 0 &&
+    proof.networkAlias === target.hostname &&
+    proof.databasePort === 5432 &&
+    target.port === 5432 &&
+    proof.imageDigest === APPROVED_POSTGRES_IMAGE_DIGEST &&
+    proof.containerAddresses.length > 0 &&
+    new Set(proof.containerAddresses).size === proof.containerAddresses.length &&
+    proof.containerAddresses.every(isPrivateIPv4Address);
 }
 
 export async function preflightDisposablePostgresTargets(
@@ -2051,9 +2116,10 @@ export function assertPostgresDatabaseAccessBoundary(
       !expected ||
       database.database_name !== expected.name ||
       database.is_template !== expected.isTemplate ||
-      database.allows_connections !== expected.allowsConnections
+      database.allows_connections !== expected.allowsConnections ||
+      database.can_connect !== false
     ) {
-      throw new Error("Disposable PostgreSQL instance contains an unexpected database identity");
+      throw new Error("PostgreSQL test role has unexpected cross-database CONNECT access or database identity");
     }
   }
 }
@@ -2074,7 +2140,6 @@ const identityQuery = `
          role_catalog.oid::text AS authenticated_role_oid,
          inet_server_addr()::text AS server_address,
          inet_server_port() AS server_port,
-         current_setting('data_directory') AS data_directory,
          current_setting('server_version_num')::integer AS server_version_num,
          db_catalog.oid::text AS database_oid,
          db_catalog.datdba = role_catalog.oid AS is_database_owner,
@@ -2244,33 +2309,153 @@ const roleDatabaseSettingsQuery = `
    ORDER BY setdatabase, setrole
 `;
 
+export interface PostgresPreflightQueryPool {
+  query(queryText: string): Promise<{ rows: unknown[] }>;
+  end(): Promise<void>;
+}
+
+type PostgresPreflightPoolFactory = (connectionString: string) => PostgresPreflightQueryPool;
+
+function isPostgresDatabaseIdentity(value: unknown): value is PostgresDatabaseIdentity {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const identity = value as Record<string, unknown>;
+  return typeof identity.database_name === "string" &&
+    typeof identity.connected_role === "string" &&
+    typeof identity.authenticated_role === "string" &&
+    typeof identity.authenticated_role_oid === "string" &&
+    typeof identity.server_address === "string" &&
+    typeof identity.server_port === "number" &&
+    typeof identity.server_version_num === "number" &&
+    typeof identity.database_oid === "string" &&
+    typeof identity.is_database_owner === "boolean" &&
+    typeof identity.can_login === "boolean" &&
+    typeof identity.is_superuser === "boolean" &&
+    typeof identity.can_create_database === "boolean" &&
+    typeof identity.can_create_role === "boolean" &&
+    typeof identity.can_replicate === "boolean" &&
+    typeof identity.bypasses_rls === "boolean" &&
+    (identity.credential_expiry instanceof Date || identity.credential_expiry === null) &&
+    typeof identity.inherited_role_count === "number" &&
+    typeof identity.other_owned_database_count === "number";
+}
+
+function isPostgresDatabaseAccess(value: unknown): value is PostgresDatabaseAccess {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const database = value as Record<string, unknown>;
+  return typeof database.database_oid === "string" &&
+    typeof database.database_name === "string" &&
+    typeof database.is_template === "boolean" &&
+    typeof database.allows_connections === "boolean" &&
+    typeof database.can_connect === "boolean";
+}
+
+function safeSqlState(error: unknown): string | undefined {
+  if (
+    typeof error !== "object" ||
+    error === null ||
+    !("code" in error) ||
+    typeof error.code !== "string" ||
+    !/^[0-9A-Z]{5}$/.test(error.code)
+  ) {
+    return undefined;
+  }
+  return error.code;
+}
+
+function classifyPreflightQueryError(
+  stage: "instance identity" | "database access boundaries" | "catalog emptiness" |
+    "role/database settings",
+  error: unknown,
+): Error {
+  const sqlState = safeSqlState(error);
+  let category = "unclassified";
+  if (sqlState === "42501") category = "permission-denied";
+  else if (sqlState?.startsWith("08")) category = "connection-failure";
+  else if (sqlState?.startsWith("28")) category = "authentication-failure";
+  else if (sqlState === "3D000") category = "database-not-found";
+  else if (sqlState === "57014") category = "query-cancelled-or-timeout";
+
+  if (
+    stage === "instance identity" &&
+    sqlState === "42501" &&
+    error instanceof Error &&
+    /permission denied to examine.*data_directory/i.test(error.message)
+  ) {
+    category = "restricted-data-directory";
+  }
+
+  return new Error(
+    `PostgreSQL ${stage} could not be verified (SQLSTATE: ${sqlState ?? "unavailable"}; category: ${category})`,
+  );
+}
+
+function isPostgresCatalogInventory(value: unknown): value is PostgresCatalogInventory {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const inventory = value as Record<string, unknown>;
+  const keys = [
+    "publicSchemaPresent",
+      "unexpectedSchemas",
+      "relations",
+      "routines",
+      "types",
+      "extensions",
+      "operators",
+      "accessMethods",
+      "textSearchObjects",
+      "collationsAndConversions",
+      "statistics",
+      "languages",
+      "foreignObjects",
+      "eventTriggers",
+      "defaultPrivileges",
+      "publications",
+      "subscriptions",
+      "largeObjects",
+      "roleDatabaseSettings",
+      "migrationJournal",
+  ];
+  return Object.keys(inventory).length === keys.length &&
+    keys.every((key) => Object.hasOwn(inventory, key)) &&
+    typeof inventory.publicSchemaPresent === "boolean" &&
+    keys.slice(1).every((key) =>
+      Array.isArray(inventory[key]) &&
+      (inventory[key] as unknown[]).every((entry) => typeof entry === "string")
+    );
+}
+
 export async function verifyDisposablePostgresDatabase(
   target: DisposablePostgresTarget,
   containerProof: DisposablePostgresContainerProof,
   options: { requireEmpty: boolean },
-): Promise<VerifiedPostgresDatabase> {
-  const pool = new Pool({
-    connectionString: target.connectionString,
+  poolFactory: PostgresPreflightPoolFactory = (connectionString) => new Pool({
+    connectionString,
     connectionTimeoutMillis: 5000,
     statement_timeout: 5000,
-  });
+  }),
+): Promise<VerifiedPostgresDatabase> {
+  const pool = poolFactory(target.connectionString);
 
   try {
-    let identity: PostgresDatabaseIdentity | undefined;
+    let identity: PostgresDatabaseIdentity;
     try {
       const result = await pool.query(identityQuery);
-      identity = result.rows[0] as PostgresDatabaseIdentity | undefined;
-    } catch {
-      throw new Error("PostgreSQL instance identity and least-privilege role could not be verified");
+      if (result.rows.length !== 1 || !isPostgresDatabaseIdentity(result.rows[0])) {
+        throw new Error("Incomplete or ambiguous identity result");
+      }
+      identity = result.rows[0];
+    } catch (error: unknown) {
+      throw classifyPreflightQueryError("instance identity", error);
     }
-    if (!identity) throw new Error("PostgreSQL instance identity could not be verified");
     const verifiedIdentity = assertPostgresDatabaseIdentity(target, containerProof, identity);
     let databaseAccess: PostgresDatabaseAccess[];
     try {
       const result = await pool.query(databaseAccessQuery);
-      databaseAccess = result.rows as PostgresDatabaseAccess[];
-    } catch {
-      throw new Error("PostgreSQL database access boundaries could not be verified");
+      if (!result.rows.every(isPostgresDatabaseAccess)) {
+        throw new Error("Incomplete database access result");
+      }
+      databaseAccess = result.rows;
+    } catch (error: unknown) {
+      throw classifyPreflightQueryError("database access boundaries", error);
     }
     assertPostgresDatabaseAccessBoundary(
       target,
@@ -2282,16 +2467,29 @@ export async function verifyDisposablePostgresDatabase(
       let inventory: PostgresCatalogInventory;
       try {
         const result = await pool.query(inventoryQuery);
-        inventory = result.rows[0] as PostgresCatalogInventory;
-      } catch {
-        throw new Error("PostgreSQL catalog emptiness could not be verified");
+        if (result.rows.length !== 1 || !isPostgresCatalogInventory(result.rows[0])) {
+          throw new Error("Incomplete catalog inventory result");
+        }
+        inventory = result.rows[0];
+      } catch (error: unknown) {
+        throw classifyPreflightQueryError("catalog emptiness", error);
       }
       let roleDatabaseSettings: PostgresRoleDatabaseSetting[];
       try {
         const result = await pool.query(roleDatabaseSettingsQuery);
+        if (!result.rows.every((setting) =>
+          typeof setting === "object" &&
+          setting !== null &&
+          "setdatabase" in setting &&
+          typeof setting.setdatabase === "string" &&
+          "setrole" in setting &&
+          typeof setting.setrole === "string"
+        )) {
+          throw new Error("Incomplete role/database settings result");
+        }
         roleDatabaseSettings = result.rows as PostgresRoleDatabaseSetting[];
-      } catch {
-        throw new Error("PostgreSQL role/database settings could not be verified");
+      } catch (error: unknown) {
+        throw classifyPreflightQueryError("role/database settings", error);
       }
       inventory.roleDatabaseSettings = collectApplicablePostgresRoleDatabaseSettings(
         roleDatabaseSettings,

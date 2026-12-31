@@ -434,6 +434,69 @@ only in a separate runner on the rehearsal network. It applies migrations
 workflow allows the already-migrated integration target but still verifies its
 identity and privileges.
 
+### Identity and least-privilege verification
+
+The two verification layers establish different facts and are bound together
+without granting the application role additional PostgreSQL privileges:
+
+- The trusted host inspects the exact container ID and approved image digest,
+  image/container entrypoint and command, user and working-directory defaults,
+  allowed environment, and `PGDATA`. It verifies that the matching fresh named
+  volume is the only data mount, is exclusively attached, and covers the pinned
+  image's data directory. It
+  obtains the cluster system identifier by running `pg_controldata` for that
+  directory inside the attested container as `postgres`; it does not call
+  `pg_control_system()` as the application role.
+- The runner connects only to the UUID-derived network alias. Before and
+  after the workload, the host re-attests the same container proof and the
+  single-runner network membership. Inside the isolated runner, DNS must
+  resolve the alias only to the attested container addresses; the authenticated
+  SQL connection must report one of those exact server addresses and port
+  5432. The UUID/run ID, alias, container ID, network/volume identity, and
+  cluster identifier are carried in the host-generated proof mounted through
+  the runner's protected secret file. The runner has no Docker socket or
+  daemon access, so it cannot replace that host-side evidence.
+- SQL verifies the database and authenticated role names, OIDs, server
+  version, owner status, role attributes/memberships, expiration, and
+  effective database CONNECT boundary. Docker remains authoritative for
+  `PGDATA`, volume attachment, image/command, and cluster identity. In
+  particular, the identity SQL does not read `current_setting('data_directory')`:
+  PostgreSQL 18 restricts that setting from this least-privilege role, while
+  the host-side `PGDATA`/volume/cluster checks establish the equivalent
+  container identity independently.
+
+The preflight queries continue to inspect the catalogs needed for the empty
+database and role boundary checks. They read only subscription names from
+`pg_subscription` (never the restricted `subconninfo`), membership rows from
+`pg_auth_members`, public role metadata through `pg_roles`, database metadata
+and effective CONNECT rights through `pg_database`, large-object identifiers
+from `pg_largeobject_metadata`, and applicable database/role OIDs from
+`pg_db_role_setting`. Catalog inspection errors or incomplete results fail
+closed; no inaccessible catalog is treated as empty. SQLSTATEs and a small
+fixed category may be reported, but PostgreSQL messages, connection details,
+and secrets are not emitted. No `pg_monitor`, `pg_read_all_settings`,
+superuser, or other added database privileges are required.
+
+This binding assumes trusted exclusive control of the local Docker daemon for
+the operation; Docker CLI inspection cannot prevent an independent daemon
+client from changing resources after an inspection. If exclusive control,
+host attestations, address binding, or catalog visibility is unavailable, do
+not proceed. This workflow does not claim live acceptance based on unit tests
+or Docker metadata alone.
+
+To rerun the no-mutation preflight against the already-provisioned V4 targets,
+from the repository root use:
+
+```sh
+npm run test:postgres:preflight
+```
+
+This command reads the existing protected V4 state/credential references and
+performs the live Docker attestations and read-only SQL checks described
+above. It does not provision, bootstrap, recover, migrate, or create a new
+environment. Run it only with the approved exclusive Docker-daemon control;
+do not print or copy the credential contents.
+
 ## Abort and cleanup conditions
 
 Abort before any migration on any unexpected image, container, volume, network,
