@@ -2248,7 +2248,7 @@ const inventoryQuery = `
   SELECT
     EXISTS(SELECT 1 FROM pg_namespace WHERE nspname = 'public') AS "publicSchemaPresent",
     ARRAY(
-      SELECT nspname
+      SELECT nspname::text
         FROM pg_namespace
        WHERE nspname NOT IN ('public', 'pg_catalog', 'information_schema', 'pg_toast')
          AND nspname !~ '^pg_temp_[0-9]+$'
@@ -2283,7 +2283,7 @@ const inventoryQuery = `
        ORDER BY namespace.nspname, type.typname
     ) AS types,
     ARRAY(
-      SELECT extension.extname
+      SELECT extension.extname::text
         FROM pg_extension AS extension
         JOIN pg_namespace AS namespace ON namespace.oid = extension.extnamespace
        WHERE namespace.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -2341,7 +2341,7 @@ const inventoryQuery = `
        ORDER BY namespace.nspname, statistic.stxname
     ) AS statistics,
     ARRAY(
-      SELECT lanname
+      SELECT lanname::text
         FROM pg_language
        WHERE lanname NOT IN ('internal', 'c', 'sql', 'plpgsql')
        ORDER BY lanname
@@ -2355,15 +2355,15 @@ const inventoryQuery = `
         ) AS foreign_object
        ORDER BY foreign_object.name
     ) AS "foreignObjects",
-    ARRAY(SELECT evtname FROM pg_event_trigger ORDER BY evtname) AS "eventTriggers",
+    ARRAY(SELECT evtname::text FROM pg_event_trigger ORDER BY evtname) AS "eventTriggers",
     ARRAY(
       SELECT format('%I.%I', COALESCE(namespace.nspname, '<database>'), acl.defaclobjtype)
         FROM pg_default_acl AS acl
         LEFT JOIN pg_namespace AS namespace ON namespace.oid = acl.defaclnamespace
        ORDER BY 1
     ) AS "defaultPrivileges",
-    ARRAY(SELECT pubname FROM pg_publication ORDER BY pubname) AS publications,
-    ARRAY(SELECT subname FROM pg_subscription ORDER BY subname) AS subscriptions,
+    ARRAY(SELECT pubname::text FROM pg_publication ORDER BY pubname) AS publications,
+    ARRAY(SELECT subname::text FROM pg_subscription ORDER BY subname) AS subscriptions,
     ARRAY(SELECT oid::text FROM pg_largeobject_metadata ORDER BY oid) AS "largeObjects",
     ARRAY[]::text[] AS "roleDatabaseSettings",
     ARRAY(

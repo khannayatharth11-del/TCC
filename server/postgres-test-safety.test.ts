@@ -2138,6 +2138,130 @@ test("every SQL preflight stage returns only bounded SQLSTATE diagnostics", asyn
   }
 });
 
+
+test("catalog SQL uses text arrays compatible with the installed PostgreSQL driver", async () => {
+  const { default: pg } = await import("pg");
+
+  const parseTextArray = pg.types.getTypeParser(
+    1009 as Parameters<typeof pg.types.getTypeParser>[0],
+    "text",
+  );
+
+  assert.deepEqual(parseTextArray("{}"), []);
+  assert.deepEqual(parseTextArray("{example}"), ["example"]);
+  assert.deepEqual(
+    parseTextArray("{first,second}"),
+    ["first", "second"],
+  );
+
+  let inventoryQueries = 0;
+
+  const fakePool = {
+    async query(queryText: string) {
+      if (queryText.includes("WITH RECURSIVE inherited_roles")) {
+        return { rows: [safeDatabaseIdentity()] };
+      }
+
+      if (queryText.includes("has_database_privilege")) {
+        return { rows: safeDatabaseAccess() };
+      }
+
+      if (queryText.includes("pg_namespace")) {
+        inventoryQueries += 1;
+
+        for (const expression of [
+          "nspname",
+          "extension.extname",
+          "lanname",
+          "evtname",
+          "pubname",
+          "subname",
+        ]) {
+          assert.ok(
+            queryText.includes(`SELECT ${expression}::text`),
+            `Missing text cast for ${expression}`,
+          );
+        }
+
+        const inventory = emptyInventory();
+
+        for (const field of [
+          "unexpectedSchemas",
+          "extensions",
+          "languages",
+          "eventTriggers",
+          "publications",
+          "subscriptions",
+        ] as const) {
+          inventory[field] = parseTextArray("{}");
+        }
+
+        return { rows: [inventory] };
+      }
+
+      if (queryText.includes("pg_db_role_setting")) {
+        return { rows: [] };
+      }
+
+      throw new Error("Unexpected test query");
+    },
+
+    async end() {},
+  };
+
+  await verifyDisposablePostgresDatabase(
+    target,
+    containerProof,
+    { requireEmpty: true },
+    () => fakePool,
+  );
+
+  assert.equal(inventoryQueries, 1);
+});
+
+test("catalog preflight rejects unparsed PostgreSQL name arrays", async () => {
+  const { default: pg } = await import("pg");
+
+  const parseNameArray = pg.types.getTypeParser(
+    1003 as Parameters<typeof pg.types.getTypeParser>[0],
+    "text",
+  );
+  const unparsedArray = parseNameArray("{}");
+
+  assert.equal(typeof unparsedArray, "string");
+
+  const fakePool = {
+    async query(queryText: string) {
+      if (queryText.includes("WITH RECURSIVE inherited_roles")) {
+        return { rows: [safeDatabaseIdentity()] };
+      }
+
+      if (queryText.includes("has_database_privilege")) {
+        return { rows: safeDatabaseAccess() };
+      }
+
+      return {
+        rows: [{
+          ...emptyInventory(),
+          unexpectedSchemas: unparsedArray,
+        }],
+      };
+    },
+
+    async end() {},
+  };
+
+  await assert.rejects(
+    verifyDisposablePostgresDatabase(
+      target,
+      containerProof,
+      { requireEmpty: true },
+      () => fakePool,
+    ),
+    /catalog emptiness.*SQLSTATE: unavailable/,
+  );
+});
+
 test("ambiguous identity and malformed catalog results cannot pass preflight", async () => {
   const emptyIdentityPool = {
     async query() { return { rows: [] }; },
