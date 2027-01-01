@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { opportunityAuditEvents, organizationInvitations } from "@shared/schema";
+import {
+  opportunityAuditEvents,
+  organizationInvitations,
+  organizations,
+} from "@shared/schema";
 import { PgDialect } from "drizzle-orm/pg-core";
 import {
   acceptPendingInvitation,
@@ -23,9 +27,43 @@ interface InvitationRow {
 function createExpiryExecutor(rows: InvitationRow[], options: { failAudit?: boolean } = {}) {
   const auditEvents: Record<string, unknown>[] = [];
   const whereSql: string[] = [];
+  const calls: string[] = [];
   const dialect = new PgDialect();
 
   const executor = {
+    select(selection: { id: typeof organizations.id }) {
+      assert.equal(selection.id, organizations.id);
+      return {
+        from(table: typeof organizations) {
+          assert.equal(table, organizations);
+          return {
+            where(condition: Parameters<PgDialect["sqlToQuery"]>[0]) {
+              const query = dialect.sqlToQuery(condition);
+              const match = /"id" = \$([0-9]+)/.exec(query.sql);
+              const requestedOrganization = match
+                ? query.params[Number(match[1]) - 1]
+                : undefined;
+              return {
+                limit(limit: number) {
+                  assert.equal(limit, 1);
+                  return {
+                    for(lockMode: string) {
+                      assert.equal(lockMode, "update");
+                      calls.push("organization-lock");
+                      return Promise.resolve(
+                        requestedOrganization === "org-1"
+                          ? [{ id: "org-1" }]
+                          : [],
+                      );
+                    },
+                  };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
     update(table: typeof organizationInvitations) {
       assert.equal(table, organizationInvitations);
       return {
@@ -59,6 +97,7 @@ function createExpiryExecutor(rows: InvitationRow[], options: { failAudit?: bool
                     && (cutoff === undefined || row.expiresAt <= cutoff)
                     && (cutoffExclusive === undefined || row.expiresAt > cutoffExclusive),
                   );
+                  calls.push("invitation-update");
                   for (const row of changed) Object.assign(row, values);
                   return changed.map(({ id }) => ({ id }));
                 },
@@ -89,7 +128,7 @@ function createExpiryExecutor(rows: InvitationRow[], options: { failAudit?: bool
       throw error;
     }
   };
-  return { executor, auditEvents, whereSql, transaction };
+  return { executor, auditEvents, whereSql, calls, transaction };
 }
 
 function invitation(
@@ -280,6 +319,48 @@ test("individual expiry is tenant-scoped and only audits a pending expired invit
     action: "organization_invitation_expired",
     details: { invitationId: "target" },
   });
+});
+
+test("individual expiry locks organization before invitation update", async () => {
+  const rows = [invitation("ordered", "org-1")];
+  const { executor, auditEvents, calls } = createExpiryExecutor(rows);
+
+  assert.equal(await expireInvitation(executor, "org-1", "ordered", now), true);
+  assert.deepEqual(calls, ["organization-lock", "invitation-update"]);
+  assert.equal(rows[0].status, "expired");
+  assert.equal(auditEvents.length, 1);
+});
+
+test("individual expiry returns false when organization is missing", async () => {
+  const rows = [invitation("missing-org", "org-1")];
+  const { executor, auditEvents, calls } = createExpiryExecutor(rows);
+
+  assert.equal(await expireInvitation(executor, "org-2", "missing-org", now), false);
+  assert.deepEqual(calls, ["organization-lock"]);
+  assert.equal(rows[0].status, "pending");
+  assert.equal(auditEvents.length, 0);
+});
+
+test("individual expiry returns false for a not-yet-expired invitation", async () => {
+  const rows = [invitation("future", "org-1", new Date("2026-03-01T00:00:00Z"))];
+  const { executor, auditEvents, calls } = createExpiryExecutor(rows);
+
+  assert.equal(await expireInvitation(executor, "org-1", "future", now), false);
+  assert.deepEqual(calls, ["organization-lock", "invitation-update"]);
+  assert.equal(rows[0].status, "pending");
+  assert.equal(auditEvents.length, 0);
+});
+
+test("individual expiry audit failure rolls back within the enclosing transaction", async () => {
+  const rows = [invitation("individual-rollback", "org-1")];
+  const { auditEvents, transaction } = createExpiryExecutor(rows, { failAudit: true });
+
+  await assert.rejects(
+    transaction((tx) => expireInvitation(tx, "org-1", "individual-rollback", now)),
+    /audit insert failed/,
+  );
+  assert.equal(rows[0].status, "pending");
+  assert.equal(auditEvents.length, 0);
 });
 
 test("migration preserves existing user audit rows and constrains actor combinations", async () => {

@@ -31,7 +31,10 @@ import {
   parseIntegrationTestEntryTarget,
 } from "./postgres-test-safety";
 import {
+  createPostgresRaceDiagnostic,
+  matchPostgresBarrierCandidates,
   runConcurrentOperationsAtPostgresBarrier,
+  sanitizePostgresRaceError,
   type PostgresRaceBarrierController,
 } from "./postgres-test-barrier";
 
@@ -355,22 +358,19 @@ function createDatabaseBarrierController(
             `distinctBackends=${candidatePids.length} backends=${backendDetails || "none"} ` +
             `expectedPredicates=${expectedPredicates || "none"}`;
 
-          const usedPids = new Set<number>();
-          const matched = expectedQueries.every((needle) => {
-            const candidate = candidates.find((row) =>
-              !usedPids.has(Number(row.pid)) &&
-              typeof row.query === "string" &&
-              row.query.toLowerCase().includes(needle.toLowerCase()),
-            );
-            if (!candidate) return false;
-            usedPids.add(Number(candidate.pid));
-            return true;
-          });
-          if (matched) return [...usedPids];
+          const matched = matchPostgresBarrierCandidates(
+            result.rows,
+            expectedQueries,
+            coordinatorPid,
+          );
+          if (matched) return matched;
           await new Promise((resolve) => setTimeout(resolve, 20));
         }
         if (signal.aborted) throw new Error("PostgreSQL barrier polling aborted");
-        throw new Error("Timed out waiting for independent PostgreSQL lock waiters");
+        throw createPostgresRaceDiagnostic(
+          "barrier-wait",
+          "Timed out waiting for independent PostgreSQL lock waiters",
+        );
       } finally {
         if (sessionTimeoutSet && !unsafeState) {
           try {
@@ -437,14 +437,22 @@ function runConcurrentAtDatabaseBarrier<T>(
   lockTargets: DatabaseBarrierTarget[],
   expectedQueries: string[],
   startOperations: () => Promise<T>[],
-  beforeRelease?: () => Promise<void>,
+  options?: {
+    beforeRelease?: () => Promise<void>;
+    raceLabel?: "acceptance-revocation" | "acceptance-expiry";
+  },
 ) {
   return runConcurrentOperationsAtPostgresBarrier(
     createDatabaseBarrierController(lockTargets, expectedQueries),
     expectedQueries.length,
     startOperations,
-    { timeoutMs: databaseBarrierTimeoutMs, beforeRelease },
-  );
+    {
+      timeoutMs: databaseBarrierTimeoutMs,
+      beforeRelease: options?.beforeRelease,
+    },
+  ).catch((error: unknown) => {
+    throw sanitizePostgresRaceError(error, options?.raceLabel);
+  });
 }
 
 test("PostgreSQL permission resolution and storage enforce roles and organization boundaries", async (t) => {
@@ -904,6 +912,7 @@ test("invitation decline, revocation, expiry and competing acceptance/revocation
         contested.invitation!.id,
       ).then((status): InvitationRaceResult => ({ kind: "revocation", result: undefined, status })),
     ],
+    { raceLabel: "acceptance-revocation" },
   );
   const [acceptance, revocation] = invitationRace.results;
   assert.equal(acceptance.kind, "acceptance");
@@ -943,22 +952,24 @@ test("invitation decline, revocation, expiry and competing acceptance/revocation
       { table: "organizations", id: organizationId },
       { table: "organization_invitations", id: expiring.invitation!.id },
     ],
-    ["FOR UPDATE", 'UPDATE "organization_invitations"'],
+    ["FOR UPDATE", "FOR UPDATE"],
     () => [
       membershipStorage.acceptInvitation(fixture.userIds.outsider, expiring.hash),
-      database.transaction((tx: any) => expireInvitation(
-        tx,
-        organizationId,
-        expiring.invitation!.id,
-        new Date(),
-      )),
+      database.transaction(async (tx: any) => {
+        let remaining = expiryBoundary.getTime() - Date.now();
+        while (remaining > 0) {
+          await new Promise((resolve) => setTimeout(resolve, remaining));
+          remaining = expiryBoundary.getTime() - Date.now();
+        }
+        return expireInvitation(
+          tx,
+          organizationId,
+          expiring.invitation!.id,
+          new Date(),
+        );
+      }),
     ],
-    async () => {
-      const remaining = expiryBoundary.getTime() - Date.now();
-      if (remaining > 0) {
-        await new Promise((resolve) => setTimeout(resolve, remaining));
-      }
-    },
+    { raceLabel: "acceptance-expiry" },
   );
   const [lateAcceptance] = expiryRace.results;
   assert.equal(lateAcceptance, undefined);
@@ -972,6 +983,33 @@ test("invitation decline, revocation, expiry and competing acceptance/revocation
     [organizationId, expiring.invitation!.id],
   );
   assert.deepEqual(expiryRaceAudits.rows, [{
+    action: "organization_invitation_expired",
+    actor_type: "system",
+    actor_user_id: null,
+  }]);
+  assert.equal(
+    await membershipStorage.acceptInvitation(fixture.userIds.outsider, expiring.hash),
+    undefined,
+    "replaying the expired invitation must not accept it",
+  );
+  const [outsiderMembership] = await database.select({
+    id: organizationMemberships.id,
+    status: organizationMemberships.status,
+  }).from(organizationMemberships)
+    .where(and(
+      eq(organizationMemberships.organizationId, organizationId),
+      eq(organizationMemberships.userId, fixture.userIds.outsider),
+    ));
+  assert.equal(outsiderMembership, undefined);
+  const replayAudits = await pool.query(
+    `SELECT action, actor_type, actor_user_id
+       FROM opportunity_audit_events
+      WHERE organization_id = $1
+        AND details->>'invitationId' = $2
+        AND action IN ('organization_invitation_expired', 'organization_invitation_accepted')`,
+    [organizationId, expiring.invitation!.id],
+  );
+  assert.deepEqual(replayAudits.rows, [{
     action: "organization_invitation_expired",
     actor_type: "system",
     actor_user_id: null,

@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  createPostgresRaceDiagnostic,
+  matchPostgresBarrierCandidates,
   runConcurrentOperationsAtPostgresBarrier,
+  sanitizePostgresRaceError,
   type PostgresRaceBarrierController,
 } from "./postgres-test-barrier";
 
@@ -243,4 +246,190 @@ test("PostgreSQL barrier rejects duplicate backend identities and cancels pendin
   assert.equal(state.rolledBack, true);
   assert.equal(state.cancelled, false);
   assert.equal(state.closed, true);
+});
+
+  test("blocker-chain matcher accepts two directly blocked competitors", () => {
+    const matched = matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+    ], ["FOR UPDATE", "FOR UPDATE"], 9001);
+    assert.deepEqual(matched, [7101, 7102]);
+  });
+
+  test("blocker-chain matcher accepts direct and transitive coordinator blocking", () => {
+    const matched = matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: [7103], query: "SELECT ... FOR UPDATE" },
+      { pid: 7103, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... other" },
+    ], ["FOR UPDATE", "FOR UPDATE"], 9001);
+    assert.deepEqual(matched, [7101, 7102]);
+  });
+
+  test("blocker-chain matcher accepts multi-hop coordinator blocking", () => {
+    const matched = matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [7102], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: [7103], query: "SELECT ... other" },
+      { pid: 7103, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... other" },
+    ], ["FOR UPDATE"], 9001);
+    assert.deepEqual(matched, [7101]);
+  });
+
+  test("blocker-chain matcher rejects unrelated chains and cycles without coordinator reachability", () => {
+    assert.equal(matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [7102], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: [7101], query: "SELECT ... other" },
+    ], ["FOR UPDATE"], 9001), undefined);
+    assert.equal(matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [7102], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: [9100], query: "SELECT ... other" },
+    ], ["FOR UPDATE"], 9001), undefined);
+  });
+
+  test("blocker-chain matcher handles invalid identities and excludes coordinator", () => {
+    assert.deepEqual(matchPostgresBarrierCandidates([
+      { pid: "bad", state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+      { pid: undefined, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: ["bad", 9001], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: undefined, query: "SELECT ... FOR UPDATE" },
+      { pid: 7103, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+      { pid: 9001, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+    ], ["FOR UPDATE", "FOR UPDATE"], 9001), [7101, 7103]);
+  });
+
+  test("blocker-chain matcher supports duplicate predicates and overlapping assignment", () => {
+    assert.deepEqual(matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+    ], ["FOR UPDATE", "FOR UPDATE"], 9001), [7101, 7102]);
+    assert.deepEqual(matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "FOR UPDATE DELETE" },
+      { pid: 7102, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "FOR UPDATE" },
+    ], ["FOR UPDATE", "DELETE"], 9001), [7102, 7101]);
+  });
+
+  test("blocker-chain matcher rejects nonmatching queries and inactive lock waits", () => {
+    assert.equal(matchPostgresBarrierCandidates([
+      { pid: 7101, state: "active", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... DELETE" },
+    ], ["FOR UPDATE"], 9001), undefined);
+    assert.equal(matchPostgresBarrierCandidates([
+      { pid: 7101, state: "idle", wait_event_type: "Lock", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+      { pid: 7102, state: "active", wait_event_type: "IO", blocking_pids: [9001], query: "SELECT ... FOR UPDATE" },
+    ], ["FOR UPDATE", "FOR UPDATE"], 9001), undefined);
+  });
+
+  test("race error sanitization suppresses raw database messages and preserves nested SQLSTATE", () => {
+    const raw = Object.assign(new Error("password=do-not-print token_hash=secret"), { code: "XX000" });
+    const sanitized = sanitizePostgresRaceError(raw, "acceptance-expiry");
+    assert.match(sanitized.message, /^acceptance-expiry: Error code XX000$/);
+    assert.equal(sanitized.message.includes("do-not-print"), false);
+    assert.equal(sanitized.message.includes("secret"), false);
+
+    const nestedCause = Object.assign(new Error("database detail"), { code: "40P01" });
+    const nested = Object.assign(new Error("deadlock detected"), { cause: nestedCause });
+    const nestedSanitized = sanitizePostgresRaceError(nested, "acceptance-expiry");
+    assert.equal(nestedSanitized.message, "acceptance-expiry: Error code 40P01");
+  });
+
+  test("race error sanitization preserves fixed labels and controlled timeout diagnostics", () => {
+    const timeout = sanitizePostgresRaceError(
+      createPostgresRaceDiagnostic(
+        "barrier-wait",
+        "Timed out waiting for independent PostgreSQL operations at the barrier operations=1:started,2:resolved attempts=2",
+      ),
+      "acceptance-revocation",
+    );
+    assert.equal(
+      timeout.message,
+      "acceptance-revocation: Timed out waiting for independent PostgreSQL operations at the barrier operations=1:started,2:resolved attempts=2",
+    );
+    const operationState = sanitizePostgresRaceError(
+      createPostgresRaceDiagnostic(
+        "operation-state",
+        "PostgreSQL race operation 1 rejected before reaching the barrier (Error code 40P01)",
+      ),
+      "acceptance-expiry",
+    );
+    assert.equal(
+      operationState.message,
+      "acceptance-expiry: PostgreSQL race operation 1 rejected before reaching the barrier (Error code 40P01)",
+    );
+  });
+
+  test("race error sanitization preserves aggregate cleanup semantics", () => {
+    const aggregate = new AggregateError([
+      createPostgresRaceDiagnostic(
+        "barrier-wait",
+        "Timed out waiting for independent PostgreSQL operations at the barrier",
+      ),
+      Object.assign(new Error("password=do-not-print"), { code: "XX000" }),
+    ], "PostgreSQL race barrier failed and cleanup was incomplete");
+    const sanitized = sanitizePostgresRaceError(aggregate, "acceptance-expiry");
+    assert.ok(sanitized instanceof AggregateError);
+    assert.equal(sanitized.message, "acceptance-expiry: PostgreSQL race barrier failed and cleanup was incomplete");
+    assert.deepEqual(
+      sanitized.errors.map((item: unknown) => item instanceof Error ? item.message : String(item)),
+      ["Timed out waiting for independent PostgreSQL operations at the barrier", "Error code XX000"],
+    );
+  });
+
+  test("race error sanitization handles cyclic causes safely", () => {
+    const cyclic = new Error("secret");
+    Object.assign(cyclic, { cause: cyclic });
+    const sanitized = sanitizePostgresRaceError(cyclic, "acceptance-expiry");
+    assert.equal(sanitized.message, "acceptance-expiry: Error");
+    assert.equal(sanitized.message.includes("secret"), false);
+});
+
+test("race error sanitization rejects arbitrary approved-prefix messages", () => {
+    const arbitrary = new Error(
+      "Timed out waiting for independent PostgreSQL operations at the barrier password=do-not-print",
+    );
+    const sanitized = sanitizePostgresRaceError(arbitrary, "acceptance-expiry");
+    assert.equal(sanitized.message, "acceptance-expiry: Error");
+    assert.equal(sanitized.message.includes("do-not-print"), false);
+});
+
+test("race error sanitization bounds recursive aggregate traversal", () => {
+    const first = new AggregateError([], "first");
+    const second = new AggregateError([], "second");
+    Object.assign(first, { errors: [second] });
+    Object.assign(second, { errors: [first] });
+    const mutual = sanitizePostgresRaceError(first, "acceptance-expiry");
+    assert.ok(mutual instanceof AggregateError);
+    assert.ok(mutual.errors[0] instanceof AggregateError);
+    assert.equal(mutual.errors[0].errors[0]?.message, "AggregateError cycle");
+
+    const self = new AggregateError([], "self");
+    Object.assign(self, { errors: [self] });
+    const recursive = sanitizePostgresRaceError(self, "acceptance-expiry");
+    assert.ok(recursive instanceof AggregateError);
+    assert.equal(recursive.errors[0]?.message, "AggregateError cycle");
+
+    const nested = new AggregateError([
+      new AggregateError([
+        new AggregateError([
+          new AggregateError([
+            new AggregateError([], "deep"),
+          ], "depth-4"),
+        ], "depth-3"),
+      ], "depth-2"),
+    ], "depth-1");
+    const excessive = sanitizePostgresRaceError(nested, "acceptance-expiry");
+    assert.ok(excessive instanceof AggregateError);
+    let deepest: unknown = excessive.errors[0];
+    for (let index = 0; index < 3; index += 1) {
+      assert.ok(deepest instanceof AggregateError);
+      deepest = deepest.errors[0];
+    }
+    assert.ok(deepest instanceof Error);
+    assert.equal(deepest.message, "AggregateError nesting limit");
+
+    const many = new AggregateError(
+      Array.from({ length: 12 }, (_, index) => new Error(`child-${index}`)),
+      "many",
+    );
+    const bounded = sanitizePostgresRaceError(many, "acceptance-expiry");
+    assert.ok(bounded instanceof AggregateError);
+    assert.equal(bounded.errors.length, 9);
+    assert.equal(bounded.errors[8]?.message, "Additional aggregate children omitted");
 });

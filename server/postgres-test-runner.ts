@@ -39,6 +39,10 @@ interface MigrationJournal {
   [key: string]: unknown;
 }
 
+export function migrationRehearsalLegacyAction(uuid: string): string {
+  return `stage3_legacy_${uuid.replaceAll("-", "")}`;
+}
+
 const projectRoot = fileURLToPath(new URL("..", import.meta.url));
 const migrationsDirectory = join(projectRoot, "migrations");
 let reportTarget: DisposablePostgresTarget | undefined;
@@ -496,7 +500,7 @@ async function runMigrationRehearsal(
   const userId = randomUUID();
   const organizationId = randomUUID();
   const invitationId = randomUUID();
-  const legacyAction = `stage3_legacy_actor_${randomUUID().replaceAll("-", "")}`;
+  const legacyAction = migrationRehearsalLegacyAction(randomUUID());
   const temporaryDirectory = await mkdtemp(join(tmpdir(), "cyberconnect-pg-rehearsal-"));
   const pool = new Pool({
     connectionString: target.connectionString,

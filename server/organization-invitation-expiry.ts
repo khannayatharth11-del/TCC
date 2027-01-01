@@ -1,4 +1,4 @@
-import { organizationInvitations } from "@shared/schema";
+import { organizationInvitations, organizations } from "@shared/schema";
 import { and, eq, gt, lte } from "drizzle-orm";
 import { writeSystemInvitationExpiryAudit, writeUserAuditEvent } from "./organization-audit";
 
@@ -26,6 +26,15 @@ export async function expireInvitation(
   invitationId: string,
   now: Date,
 ): Promise<boolean> {
+  // The executor is transaction-bound. This organization lock remains held
+  // through the invitation update and system audit insertion.
+  const [organization] = await executor.select({ id: organizations.id })
+    .from(organizations)
+    .where(eq(organizations.id, organizationId))
+    .limit(1)
+    .for("update");
+  if (!organization) return false;
+
   const [expired] = await executor.update(organizationInvitations)
     .set({ status: "expired", updatedAt: now, respondedAt: now })
     .where(and(

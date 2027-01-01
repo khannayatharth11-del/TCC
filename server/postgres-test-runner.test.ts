@@ -5,7 +5,12 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { isExpectedActorIntegrityExpression, requiredMigratedSchemaColumns, verifyMigratedSchema } from "./postgres-test-runner";
+import {
+  isExpectedActorIntegrityExpression,
+  migrationRehearsalLegacyAction,
+  requiredMigratedSchemaColumns,
+  verifyMigratedSchema,
+} from "./postgres-test-runner";
 import * as schema from "@shared/schema";
 import type { DisposablePostgresContainerProof, DisposablePostgresTarget } from "./postgres-test-safety";
 
@@ -32,6 +37,16 @@ const proof: DisposablePostgresContainerProof = {
   containerAddresses: ["172.30.0.2"],
   databasePort: 5432,
 };
+
+test("migration rehearsal legacy action fits the migration-defined varchar(48)", () => {
+  const action = migrationRehearsalLegacyAction(
+    "12345678-1234-4123-8123-123456789abc",
+  );
+  assert.equal(action, "stage3_legacy_12345678123441238123123456789abc");
+  assert.equal(action.length, 46);
+  assert.ok(action.length <= 48);
+  assert.equal(action.includes("-"), false);
+});
 
 async function expectedJournalRows(): Promise<Array<{ id: string; hash: string; created_at: string }>> {
   const journal = JSON.parse(await readFile(join(migrationsDirectory, "meta", "_journal.json"), "utf8")) as {
