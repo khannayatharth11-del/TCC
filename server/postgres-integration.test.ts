@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { Pool } from "pg";
@@ -11,13 +11,21 @@ import {
   organizationInvitations,
   organizationMemberships,
   organizations,
-  organizationProfileUpdateSchema,
-  organizationEvidenceReviewSchema,
-  organizationEvidenceSubmissionSchema,
-  organizationContentCreateSchema,
-  organizationEventCreateSchema,
   users,
 } from "@shared/schema";
+import {
+  contentInput,
+  evidenceInput,
+  evidenceReviewInput,
+  eventInput,
+  invitationStorageInput,
+  invitationTokenInput,
+  organizationProfileCityInput,
+  organizationProfileUpdateInput,
+  partialContentUpdateInput,
+  partialEventUpdateInput,
+  tokenHash,
+} from "./postgres-integration-fixtures";
 import {
   disposableDatabaseEnvironment,
   parseIntegrationTestEntryTarget,
@@ -215,41 +223,6 @@ async function installAuditFailureTrigger(
   };
 }
 
-function eventInput(title = `Synthetic event ${randomUUID()}`) {
-  return organizationEventCreateSchema.parse({
-    title,
-    description: "Synthetic defensive engineering event for a PostgreSQL integration test.",
-    type: "conference",
-    location: "Test City",
-    startDate: "2027-03-01T09:00:00.000Z",
-    endDate: "2027-03-01T17:00:00.000Z",
-  });
-}
-
-function contentInput(title = `Synthetic content ${randomUUID()}`) {
-  return organizationContentCreateSchema.parse({
-    title,
-    description: "Synthetic content for testing organization ownership and moderation.",
-    type: "article",
-    category: "security",
-    content: "Defensive engineering notes for a synthetic integration fixture.",
-  });
-}
-
-function evidenceInput() {
-  return organizationEvidenceSubmissionSchema.parse({
-    evidenceType: "business_registration",
-    issuer: "Synthetic Registry",
-    referenceCode: `TEST-${randomUUID()}`,
-    referenceUrl: "https://registry.example.test/records/synthetic",
-    expiresAt: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
-  });
-}
-
-function tokenHash(): string {
-  return createHash("sha256").update(randomUUID()).digest("hex");
-}
-
 function causedByMessage(error: unknown, message: string): boolean {
   return error instanceof Error && (
     error.message.includes(message) ||
@@ -281,6 +254,23 @@ function createDatabaseBarrierController(
   let transactionOpen = false;
   let pollingPool: import("pg").Pool | undefined;
   const observedPids = new Set<number>();
+  let diagnostic = "attempts=0 elapsedMs=0 observedCandidates=0 relevantCandidates=0 distinctBackends=0 backends=none expectedPredicates=none";
+
+  const safeState = (value: unknown): string =>
+    typeof value === "string" &&
+      ["active", "idle", "idle in transaction", "idle in transaction (aborted)", "fastpath function call", "disabled"].includes(value)
+      ? value
+      : "other";
+  const safeWaitType = (value: unknown): string =>
+    typeof value === "string" &&
+      ["Lock", "IO", "LWLock", "Client", "Activity", "IPC", "BufferPin", "Timeout", "Extension", "Network"].includes(value)
+      ? value
+      : "Other";
+  const safeWaitCategory = (value: unknown): string =>
+    typeof value === "string" &&
+      ["transactionid", "tuple", "relation", "extend", "page", "object", "userlock", "speculative token", "advisory", "buffer_content", "buffer_io", "buffer_mapping", "buffer_pin", "lock_manager", "wal_write", "wal_sync", "data_sync", "data_write"].includes(value)
+      ? value
+      : "Other";
 
   return {
     async acquire() {
@@ -298,6 +288,8 @@ function createDatabaseBarrierController(
     },
     async waitForCompetitors(signal) {
       const deadline = Date.now() + databaseBarrierTimeoutMs;
+      const observationStart = Date.now();
+      let attempts = 0;
       pollingPool ??= new Pool({
         connectionString: target.connectionString,
         connectionTimeoutMillis: databaseBarrierTimeoutMs,
@@ -317,8 +309,17 @@ function createDatabaseBarrierController(
           throw new Error("PostgreSQL barrier polling timeout could not be configured");
         }
         while (Date.now() < deadline && !signal.aborted) {
-          const result = await client.query<{ pid: number; query: string }>({
-            text: `SELECT pid, query
+          attempts += 1;
+          const result = await client.query<{
+            pid: number;
+            state: string;
+            wait_event_type: string;
+            wait_event: string;
+            blocking_pids: number[];
+            query: string | null;
+          }>({
+            text: `SELECT pid, state, wait_event_type, wait_event,
+                          pg_blocking_pids(pid) AS blocking_pids, query
                      FROM pg_stat_activity
                     WHERE datname = current_database()
                       AND pid <> pg_backend_pid()
@@ -330,15 +331,35 @@ function createDatabaseBarrierController(
           if (signal.aborted) throw new Error("PostgreSQL barrier polling aborted");
           const candidates = result.rows.filter((candidate) =>
             expectedQueries.some((needle) =>
+              typeof candidate.query === "string" &&
               candidate.query.toLowerCase().includes(needle.toLowerCase()),
             ),
           );
           for (const candidate of candidates) observedPids.add(Number(candidate.pid));
+          const candidatePids = [...new Set(candidates.map((candidate) => Number(candidate.pid)))];
+          const expectedPredicates = expectedQueries.map((needle, index) =>
+            `${index + 1}:${candidates.some((candidate) =>
+              typeof candidate.query === "string" &&
+              candidate.query.toLowerCase().includes(needle.toLowerCase()),
+            )}`,
+          ).join(",");
+          const backendDetails = candidates.map((candidate) => {
+            const blockingPids = Array.isArray(candidate.blocking_pids)
+              ? candidate.blocking_pids.map(Number).filter((pid) => Number.isInteger(pid) && pid > 0)
+              : [];
+            return `${candidate.pid}:${safeState(candidate.state)}:${safeWaitType(candidate.wait_event_type)}:${safeWaitCategory(candidate.wait_event)}:blocking=${blockingPids.join("+") || "none"}:coordinator=${blockingPids.includes(coordinatorPid)}`;
+          }).join(",");
+          diagnostic =
+            `attempts=${attempts} elapsedMs=${Date.now() - observationStart} ` +
+            `observedCandidates=${result.rows.length} relevantCandidates=${candidates.length} ` +
+            `distinctBackends=${candidatePids.length} backends=${backendDetails || "none"} ` +
+            `expectedPredicates=${expectedPredicates || "none"}`;
 
           const usedPids = new Set<number>();
           const matched = expectedQueries.every((needle) => {
             const candidate = candidates.find((row) =>
               !usedPids.has(Number(row.pid)) &&
+              typeof row.query === "string" &&
               row.query.toLowerCase().includes(needle.toLowerCase()),
             );
             if (!candidate) return false;
@@ -379,6 +400,9 @@ function createDatabaseBarrierController(
     },
     observedBackendPids() {
       return [...observedPids];
+    },
+    diagnosticSnapshot() {
+      return diagnostic;
     },
     async cancelOperations(backendPids) {
       const uniquePids = [...new Set(backendPids)]
@@ -719,12 +743,11 @@ test("invitation lifecycle enforces token identity, replay protection, terminal 
   const created = await membershipStorage.createInvitation(
     fixture.userIds.owner,
     organizationId,
-    {
-      email: fixture.emails.recipient,
-      role: "recruiter",
-      tokenHash: tokenHash(),
-      expiresAt: new Date(Date.now() + 60_000),
-    },
+    invitationStorageInput(
+      fixture.emails.recipient,
+      new Date(Date.now() + 60_000),
+      "recruiter",
+    ),
   );
   assert.equal(created.kind, "ok");
   if (created.kind !== "ok") return;
@@ -746,7 +769,7 @@ test("invitation lifecycle enforces token identity, replay protection, terminal 
     fixture.userIds.owner,
     organizationId,
     created.invitation.id,
-    { tokenHash: tokenHash(), expiresAt: new Date(Date.now() + 60_000) },
+    invitationTokenInput(new Date(Date.now() + 60_000)),
   );
   assert.equal(reissued.kind, "ok");
   if (reissued.kind !== "ok") return;
@@ -803,7 +826,7 @@ test("invitation decline, revocation, expiry and competing acceptance/revocation
     const result = await membershipStorage.createInvitation(
       fixture.userIds.owner,
       organizationId,
-      { email, role: "member", tokenHash: tokenHash(), expiresAt },
+      invitationStorageInput(email, expiresAt),
     );
     assert.equal(result.kind, "ok");
     if (result.kind !== "ok") throw new Error("Synthetic invitation creation failed");
@@ -965,10 +988,10 @@ test("invitation row and audit are rolled back when the human audit insert fails
         fixture.userIds.owner,
         organizationId,
         {
-          email: fixture.emails.recipient,
-          role: "member",
-          tokenHash: tokenHash(),
-          expiresAt: new Date(Date.now() + 60_000),
+          ...invitationStorageInput(
+            fixture.emails.recipient,
+            new Date(Date.now() + 60_000),
+          ),
         },
       ),
       (error) => causedByMessage(error, "synthetic audit failure"),
@@ -1058,7 +1081,7 @@ test("evidence authorization, expiry, organization scope and concurrent review a
   const selfReview = await organizationStorage.reviewOrganizationEvidence(
     fixture.userIds.owner,
     submission.evidence.id,
-    organizationEvidenceReviewSchema.parse({ status: "verified" }),
+    evidenceReviewInput("verified"),
   );
   assert.deepEqual(selfReview, { kind: "organization_member" });
 
@@ -1096,12 +1119,12 @@ test("evidence authorization, expiry, organization scope and concurrent review a
       organizationStorage.reviewOrganizationEvidence(
         fixture.userIds.reviewer,
         submission.evidence.id,
-        organizationEvidenceReviewSchema.parse({ status: "verified" }),
+        evidenceReviewInput("verified"),
       ),
       organizationStorage.reviewOrganizationEvidence(
         fixture.userIds.outsider,
         submission.evidence.id,
-        organizationEvidenceReviewSchema.parse({ status: "rejected" }),
+        evidenceReviewInput("rejected", "Synthetic rejection for authorization isolation"),
       ),
     ],
   );
@@ -1132,7 +1155,7 @@ test("evidence authorization, expiry, organization scope and concurrent review a
     (await organizationStorage.reviewOrganizationEvidence(
       fixture.userIds.reviewer,
       expirySubmission.evidence.id,
-      organizationEvidenceReviewSchema.parse({ status: "verified" }),
+      evidenceReviewInput("verified"),
     )).kind,
     "ok",
   );
@@ -1143,7 +1166,7 @@ test("evidence authorization, expiry, organization scope and concurrent review a
     (await organizationStorage.reviewOrganizationEvidence(
       fixture.userIds.reviewer,
       expirySubmission.evidence.id,
-      organizationEvidenceReviewSchema.parse({ status: "expired" }),
+      evidenceReviewInput("expired"),
     )).kind,
     "ok",
   );
@@ -1180,7 +1203,7 @@ test("event/content storage preserves identity, isolates organizations, and gate
       fixture.userIds.otherEventManager,
       otherOrganizationId,
       event.id,
-      { title: "Cross-organization modification" },
+      partialEventUpdateInput("Cross-organization modification"),
     ),
     undefined,
   );
@@ -1207,7 +1230,7 @@ test("event/content storage preserves identity, isolates organizations, and gate
       fixture.userIds.otherContentManager,
       otherOrganizationId,
       item.id,
-      { title: "Cross-organization content modification" },
+      partialContentUpdateInput("Cross-organization content modification"),
     ),
     undefined,
   );
@@ -1228,7 +1251,7 @@ test("event/content storage preserves identity, isolates organizations, and gate
       fixture.userIds.owner,
       organizationId,
       item.id,
-      { title: "Non-author owner edit" },
+      partialContentUpdateInput("Non-author owner edit"),
     ),
     undefined,
   );
@@ -1313,7 +1336,7 @@ test("profile updates are allowlisted, atomic with audit, and concurrent publica
   const updated = await organizationStorage.updateOrganizationProfile(
     fixture.userIds.owner,
     organizationId,
-    organizationProfileUpdateSchema.parse({ description: "Synthetic updated description" }),
+    organizationProfileUpdateInput("Synthetic updated description"),
   );
   assert.equal(updated?.description, "Synthetic updated description");
   const profileAudits = await database.select({ id: opportunityAuditEvents.id })
@@ -1344,7 +1367,7 @@ test("profile updates are allowlisted, atomic with audit, and concurrent publica
       organizationStorage.updateOrganizationProfile(
         fixture.userIds.owner,
         organizationId,
-        organizationProfileUpdateSchema.parse({ description: "Must roll back" }),
+        organizationProfileUpdateInput("Must roll back"),
       ),
       (error) => causedByMessage(error, "synthetic audit failure"),
     );
@@ -1362,7 +1385,7 @@ test("profile updates are allowlisted, atomic with audit, and concurrent publica
   };
   const profileRace = await runConcurrentAtDatabaseBarrier(
     [{ table: "organizations", id: organizationId }],
-    ["FOR UPDATE", "FOR UPDATE"],
+    ["FOR UPDATE", 'UPDATE "organizations"'],
     () => [
       organizationStorage.setPublicOrganizationProfile(
         fixture.userIds.owner,
@@ -1372,7 +1395,7 @@ test("profile updates are allowlisted, atomic with audit, and concurrent publica
       organizationStorage.updateOrganizationProfile(
         fixture.userIds.administrator,
         organizationId,
-        organizationProfileUpdateSchema.parse({ headquartersCity: "Synthetic City" }),
+        organizationProfileCityInput("Synthetic City"),
       ).then((profile): ProfileRaceResult => ({ kind: "profile", status: undefined, profile })),
     ],
   );

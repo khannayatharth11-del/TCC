@@ -13,6 +13,17 @@ import {
   type Content,
   type Event,
 } from "@shared/schema";
+import {
+  contentInput,
+  evidenceInput,
+  evidenceReviewInput,
+  eventInput,
+  invitationStorageInput,
+  organizationProfileCityInput,
+  organizationProfileUpdateInput,
+  partialContentUpdateInput,
+  partialEventUpdateInput,
+} from "./postgres-integration-fixtures";
 import { hasOrganizationPermission } from "./organization-permissions";
 import {
   createOrganizationIntegrationRouter,
@@ -390,6 +401,39 @@ test("organization event schemas preserve form compatibility and Drizzle timesta
   assert.equal(organizationEventUpdateSchema.safeParse({
     endDate: "not-a-timestamp",
   }).success, false);
+});
+
+test("PostgreSQL integration intended-valid fixtures satisfy application schemas", () => {
+  const content = contentInput("Synthetic content fixture");
+  assert.ok(content.content && content.content.length >= 100);
+  const evidence = evidenceInput("2030-01-01T00:00:00.000Z");
+  assert.equal(evidence.expiresAt, "2030-01-01T00:00:00.000Z");
+  const rejected = evidenceReviewInput(
+    "rejected",
+    "Synthetic rejection for authorization isolation",
+  );
+  assert.equal(rejected.status, "rejected");
+  assert.ok(rejected.reviewNotes && rejected.reviewNotes.length >= 5);
+  const invitation = invitationStorageInput(
+    "Recipient@Example.Test",
+    new Date("2030-01-01T00:00:00.000Z"),
+  );
+  assert.equal(invitation.email, "recipient@example.test");
+  assert.equal(invitation.role, "member");
+  assert.match(invitation.tokenHash, /^[a-f0-9]{64}$/);
+  const profile = organizationProfileUpdateInput("Synthetic updated description");
+  assert.equal(profile.description, "Synthetic updated description");
+  const city = organizationProfileCityInput("Synthetic City");
+  assert.equal(city.headquartersCity, "Synthetic City");
+  const event = eventInput("Synthetic event fixture");
+  assert.ok(event.startDate instanceof Date);
+  assert.ok(event.endDate instanceof Date);
+  const partialEvent = partialEventUpdateInput("Updated event title");
+  assert.equal(partialEvent.title, "Updated event title");
+  assert.equal("startDate" in partialEvent, false);
+  const partialContent = partialContentUpdateInput("Updated content title");
+  assert.equal(partialContent.title, "Updated content title");
+  assert.equal("content" in partialContent, false);
 });
 
 test("event managers create and manage organization events without changing organizer or moderation authority", async () => {

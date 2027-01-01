@@ -16,6 +16,7 @@ function deferred<T>() {
 function createBarrierController(options: {
   waitForCompetitors?: (signal: AbortSignal) => Promise<number[]>;
   rollbackReleases?: boolean;
+  diagnosticSnapshot?: () => string;
 } = {}) {
   const releaseGate = deferred<void>();
   const observedPids = [7101, 7102];
@@ -52,6 +53,7 @@ function createBarrierController(options: {
     async close() {
       state.closed = true;
     },
+    diagnosticSnapshot: options.diagnosticSnapshot,
   };
   return { barrier, releaseGate, state, observedPids };
 }
@@ -94,6 +96,39 @@ test("PostgreSQL barrier timeout rolls back, cancels blocked work, and closes th
       { timeoutMs: 10 },
     ),
     /Timed out waiting for independent PostgreSQL operations/,
+  );
+
+  assert.equal(state.rolledBack, true);
+  assert.equal(state.cancelled, true);
+  assert.equal(state.closed, true);
+});
+
+test("PostgreSQL barrier timeout includes sanitized operation and polling diagnostics", async () => {
+  const { barrier, releaseGate, state } = createBarrierController({
+    rollbackReleases: false,
+    diagnosticSnapshot: () => "attempts=2 elapsedMs=10 observedCandidates=1 relevantCandidates=1 distinctBackends=1 backends=7101:active:Lock:transactionid:blocking=9001:coordinator=true expectedPredicates=1:true,2:false",
+    waitForCompetitors: (signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("barrier wait aborted")), { once: true });
+    }),
+  });
+  await assert.rejects(
+    runConcurrentOperationsAtPostgresBarrier(
+      barrier,
+      2,
+      () => [
+        Promise.resolve("resolved"),
+        releaseGate.promise.then(() => "second"),
+      ],
+      { timeoutMs: 10 },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /operations=1:resolved,2:started/);
+      assert.match(error.message, /attempts=2 elapsedMs=10/);
+      assert.match(error.message, /observedCandidates=1/);
+      assert.match(error.message, /expectedPredicates=1:true,2:false/);
+      return true;
+    },
   );
 
   assert.equal(state.rolledBack, true);

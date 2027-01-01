@@ -6,6 +6,7 @@ export interface PostgresRaceBarrierController {
   observedBackendPids(): number[];
   cancelOperations(backendPids: number[]): Promise<void>;
   close(): Promise<void>;
+  diagnosticSnapshot?(): string;
 }
 
 export interface PostgresRaceBarrierResult<T> {
@@ -85,6 +86,7 @@ export async function runConcurrentOperationsAtPostgresBarrier<T>(
   let acquired = false;
   let released = false;
   let operations: Promise<T>[] = [];
+  const operationStates: Array<"started" | "resolved" | "rejected"> = [];
   let allOperations: Promise<T[]> | undefined;
   let backendPids: number[] = [];
   let results: T[] | undefined;
@@ -95,35 +97,64 @@ export async function runConcurrentOperationsAtPostgresBarrier<T>(
   try {
     await barrier.acquire();
     acquired = true;
-    operations = startOperations();
+    operations = startOperations().map((operation, index) => {
+      operationStates[index] = "started";
+      return operation.then(
+        (result) => {
+          operationStates[index] = "resolved";
+          return result;
+        },
+        (error) => {
+          operationStates[index] = "rejected";
+          throw error;
+        },
+      );
+    });
     allOperations = Promise.all(operations);
     if (operations.length !== operationCount || operationCount < 2) {
       throw new Error("PostgreSQL barrier requires the expected competing operations");
     }
 
-    backendPids = await withTimeout(
-      Promise.race([
-        barrier.waitForCompetitors(abortWait.signal),
-        allOperations.then(
-          () => {
-            throw new Error("PostgreSQL race operations completed before reaching the barrier");
-          },
-          () => new Promise<never>(() => {}),
-        ),
-        Promise.race(operations.map((operation, index) =>
-          operation.then(
-            () => new Promise<never>(() => {}),
-            (error) => {
-              throw new Error(
-                `PostgreSQL race operation ${index + 1} rejected before reaching the barrier (${sanitizedBarrierFailure(error)})`,
-              );
+    try {
+      backendPids = await withTimeout(
+        Promise.race([
+          barrier.waitForCompetitors(abortWait.signal),
+          allOperations.then(
+            () => {
+              throw new Error("PostgreSQL race operations completed before reaching the barrier");
             },
+            () => new Promise<never>(() => {}),
           ),
-        )),
-      ]),
-      options.timeoutMs,
-      "Timed out waiting for independent PostgreSQL operations at the barrier",
-    );
+          Promise.race(operations.map((operation, index) =>
+            operation.then(
+              () => new Promise<never>(() => {}),
+              (error) => {
+                throw new Error(
+                  `PostgreSQL race operation ${index + 1} rejected before reaching the barrier (${sanitizedBarrierFailure(error)})`,
+                );
+              },
+            ),
+          )),
+        ]),
+        options.timeoutMs,
+        "Timed out waiting for independent PostgreSQL operations at the barrier",
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (
+        message.includes("Timed out waiting for independent PostgreSQL operations") ||
+        message.includes("Timed out waiting for independent PostgreSQL lock waiters")
+      ) {
+        const operationSummary = operationStates
+          .map((state, index) => `${index + 1}:${state}`)
+          .join(",");
+        const snapshot = barrier.diagnosticSnapshot?.();
+        throw new Error(
+          `${message} operations=${operationSummary || "none"}${snapshot ? ` ${snapshot}` : ""}`,
+        );
+      }
+      throw error;
+    }
     if (
       backendPids.length !== operationCount ||
       new Set(backendPids).size !== operationCount ||
