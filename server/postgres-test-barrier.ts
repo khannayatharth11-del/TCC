@@ -25,6 +25,44 @@ function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string)
   });
 }
 
+function sanitizedBarrierFailure(error: unknown): string {
+  if (error instanceof Error) {
+    let code = "";
+    try {
+      const candidate = "code" in error ? error.code : undefined;
+      if (typeof candidate === "string" && /^[A-Z0-9]{5}$/.test(candidate)) {
+        code = ` code ${candidate}`;
+      }
+    } catch {
+      code = "";
+    }
+    let name = "UnknownError";
+    try {
+      name = safeBarrierErrorName(error.name);
+    } catch {
+      name = "UnknownError";
+    }
+    return `${name}${code}`;
+  }
+  return typeof error;
+}
+
+function safeBarrierErrorName(name: string): string {
+  const recognized = new Set([
+    "AggregateError",
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "ZodError",
+  ]);
+  if (name === "Error") return "Error";
+  if (name === "error") return "PostgreSQLError";
+  return recognized.has(name) ? name : "UnknownError";
+}
+
 async function settlesWithin<T>(promise: Promise<T>, timeoutMs: number): Promise<boolean> {
   try {
     await withTimeout(promise, timeoutMs, "PostgreSQL race cleanup timed out");
@@ -66,9 +104,22 @@ export async function runConcurrentOperationsAtPostgresBarrier<T>(
     backendPids = await withTimeout(
       Promise.race([
         barrier.waitForCompetitors(abortWait.signal),
-        allOperations.then(() => {
-          throw new Error("PostgreSQL race operations completed before reaching the barrier");
-        }),
+        allOperations.then(
+          () => {
+            throw new Error("PostgreSQL race operations completed before reaching the barrier");
+          },
+          () => new Promise<never>(() => {}),
+        ),
+        Promise.race(operations.map((operation, index) =>
+          operation.then(
+            () => new Promise<never>(() => {}),
+            (error) => {
+              throw new Error(
+                `PostgreSQL race operation ${index + 1} rejected before reaching the barrier (${sanitizedBarrierFailure(error)})`,
+              );
+            },
+          ),
+        )),
       ]),
       options.timeoutMs,
       "Timed out waiting for independent PostgreSQL operations at the barrier",

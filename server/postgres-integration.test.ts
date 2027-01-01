@@ -867,7 +867,10 @@ test("invitation decline, revocation, expiry and competing acceptance/revocation
     status: Awaited<ReturnType<typeof membershipStorage.revokeInvitation>> | undefined;
   };
   const invitationRace = await runConcurrentAtDatabaseBarrier(
-    [{ table: "organizations", id: organizationId }],
+    [
+      { table: "organizations", id: organizationId },
+      { table: "organization_invitations", id: contested.invitation!.id },
+    ],
     ["FOR UPDATE", "FOR UPDATE"],
     () => [
       membershipStorage.acceptInvitation(fixture.userIds.recipient, contested.hash)
@@ -1035,7 +1038,7 @@ test("evidence authorization, expiry, organization scope and concurrent review a
   assert.equal(submission.kind, "ok");
   if (submission.kind !== "ok") return;
 
-  assert.equal(
+  assert.deepEqual(
     await organizationStorage.submitOrganizationEvidence(
       fixture.userIds.outsider,
       organizationId,
@@ -1359,7 +1362,7 @@ test("profile updates are allowlisted, atomic with audit, and concurrent publica
   };
   const profileRace = await runConcurrentAtDatabaseBarrier(
     [{ table: "organizations", id: organizationId }],
-    ['UPDATE "organizations"', 'UPDATE "organizations"'],
+    ["FOR UPDATE", "FOR UPDATE"],
     () => [
       organizationStorage.setPublicOrganizationProfile(
         fixture.userIds.owner,

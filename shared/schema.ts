@@ -922,6 +922,8 @@ const organizationEventFieldsSchema = insertEventSchema.pick({
   registrationUrl: true,
   imageUrl: true,
 }).extend({
+  startDate: z.string().datetime({ offset: true }).transform((value) => new Date(value)),
+  endDate: z.string().datetime({ offset: true }).transform((value) => new Date(value)),
   registrationUrl: organizationHttpsUrlSchema,
   imageUrl: organizationHttpsUrlSchema,
 }).strict();

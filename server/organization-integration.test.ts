@@ -3,9 +3,13 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
 import express from "express";
+import { z } from "zod";
 import {
+  events,
   organizationContentCreateSchema,
   organizationEventCreateSchema,
+  organizationEventUpdateSchema,
+  insertEventSchema,
   type Content,
   type Event,
 } from "@shared/schema";
@@ -219,10 +223,12 @@ function createMemoryStorage() {
       });
       return true;
     },
-    async getPublicOrganizationAttributions(ids) {
-      return ids.includes(organizationId)
-        ? { [organizationId]: "Public Example Organization" }
-        : {};
+    async getPublicOrganizationAttributions(ids): Promise<Record<string, string>> {
+      const result: Record<string, string> = {};
+      if (ids.includes(organizationId)) {
+        result[organizationId] = "Public Example Organization";
+      }
+      return result;
     },
   };
   return { storage, memberships, events, content, auditEvents };
@@ -251,7 +257,14 @@ async function withRouter(
   }
 }
 
-function validEventInput() {
+function validEventInput(): {
+  title: string;
+  description: string;
+  type: "conference";
+  location: string;
+  startDate: string;
+  endDate: string;
+} {
   return {
     title: "Cybersecurity Research Conference",
     description: "An organization-hosted forum for security research and professional exchange.",
@@ -307,6 +320,76 @@ test("organization event and content schemas reject unsafe outbound URL schemes"
     externalLink: "",
     imageUrl: "https://content.example.org/image.png",
   }).success, true);
+});
+
+test("organization event schemas preserve form compatibility and Drizzle timestamp values", () => {
+  type FormInput = z.input<typeof insertEventSchema>;
+  type FormOutput = z.output<typeof insertEventSchema>;
+  type CreateInput = z.input<typeof organizationEventCreateSchema>;
+  type CreateOutput = z.output<typeof organizationEventCreateSchema>;
+  type UpdateInput = z.input<typeof organizationEventUpdateSchema>;
+  type UpdateOutput = z.output<typeof organizationEventUpdateSchema>;
+
+  const formInput: FormInput = {
+    ...validEventInput(),
+    startDate: "2027-03-01T09:00",
+    endDate: "2027-03-01T17:00",
+  };
+  const formOutput: FormOutput = insertEventSchema.parse(formInput);
+  const formOutputStart: string = formOutput.startDate;
+  const formOutputEnd: string = formOutput.endDate;
+  assert.equal(formOutput.startDate, "2027-03-01T09:00");
+  assert.equal(formOutput.endDate, "2027-03-01T17:00");
+  assert.equal(formOutputStart, "2027-03-01T09:00");
+  assert.equal(formOutputEnd, "2027-03-01T17:00");
+
+  const createInput: CreateInput = validEventInput();
+  const createInputStart: string = createInput.startDate;
+  const createOutput: CreateOutput = organizationEventCreateSchema.parse(createInput);
+  const createOutputStart: Date = createOutput.startDate;
+  const createOutputEnd: Date = createOutput.endDate;
+  assert.ok(createOutput.startDate instanceof Date);
+  assert.ok(createOutput.endDate instanceof Date);
+  assert.equal(events.startDate.mapToDriverValue(createOutput.startDate), "2027-03-01T09:00:00.000Z");
+  assert.equal(events.endDate.mapToDriverValue(createOutput.endDate), "2027-03-01T17:00:00.000Z");
+  assert.equal(createInputStart, "2027-03-01T09:00:00.000Z");
+  assert.equal(createOutputStart.toISOString(), "2027-03-01T09:00:00.000Z");
+  assert.equal(createOutputEnd.toISOString(), "2027-03-01T17:00:00.000Z");
+
+  const offsetCreateInput: CreateInput = {
+    ...validEventInput(),
+    startDate: "2027-03-01T09:00:00+02:00",
+    endDate: "2027-03-01T17:00:00+02:00",
+  };
+  const offsetCreateOutput: CreateOutput = organizationEventCreateSchema.parse(offsetCreateInput);
+  assert.equal(offsetCreateOutput.startDate.toISOString(), "2027-03-01T07:00:00.000Z");
+  assert.equal(offsetCreateOutput.endDate.toISOString(), "2027-03-01T15:00:00.000Z");
+  assert.equal(events.startDate.mapToDriverValue(offsetCreateOutput.startDate), "2027-03-01T07:00:00.000Z");
+
+  const updateInput: UpdateInput = {
+    startDate: "2027-03-01T09:00:00+02:00",
+  };
+  const updateOutput: UpdateOutput = organizationEventUpdateSchema.parse(updateInput);
+  const updateInputStart: string | undefined = updateInput.startDate;
+  const updateOutputStart: Date | undefined = updateOutput.startDate;
+  assert.ok(updateOutput.startDate instanceof Date);
+  assert.equal(updateOutput.startDate?.toISOString(), "2027-03-01T07:00:00.000Z");
+  assert.equal("endDate" in updateOutput, false);
+  assert.equal(updateInputStart, "2027-03-01T09:00:00+02:00");
+  assert.equal(updateOutputStart?.toISOString(), "2027-03-01T07:00:00.000Z");
+
+  const omittedInput: UpdateInput = { title: "Updated event title" };
+  const omittedOutput: UpdateOutput = organizationEventUpdateSchema.parse(omittedInput);
+  assert.equal("startDate" in omittedOutput, false);
+  assert.equal("endDate" in omittedOutput, false);
+
+  assert.equal(organizationEventCreateSchema.safeParse({
+    ...validEventInput(),
+    startDate: "not-a-timestamp",
+  }).success, false);
+  assert.equal(organizationEventUpdateSchema.safeParse({
+    endDate: "not-a-timestamp",
+  }).success, false);
 });
 
 test("event managers create and manage organization events without changing organizer or moderation authority", async () => {

@@ -101,6 +101,68 @@ test("PostgreSQL barrier timeout rolls back, cancels blocked work, and closes th
   assert.equal(state.closed, true);
 });
 
+test("PostgreSQL barrier reports sanitized operation rejection before synchronization", async () => {
+  const { barrier, releaseGate, state } = createBarrierController({
+    waitForCompetitors: (signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("barrier wait aborted")), { once: true });
+    }),
+  });
+  await assert.rejects(
+    runConcurrentOperationsAtPostgresBarrier(
+      barrier,
+      2,
+      () => [
+        Promise.reject(new Error("password=do-not-print")),
+        releaseGate.promise.then(() => "second"),
+      ],
+      { timeoutMs: 10 },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /race operation 1 rejected before reaching the barrier \(Error\)/);
+      assert.equal(error.message.includes("do-not-print"), false);
+      return true;
+    },
+  );
+
+  assert.equal(state.rolledBack, true);
+  assert.equal(state.cancelled, false);
+  assert.equal(state.closed, true);
+});
+
+test("PostgreSQL barrier diagnostic falls back for sensitive custom error names", async () => {
+  const { barrier, releaseGate, state } = createBarrierController({
+    waitForCompetitors: (signal) => new Promise((_resolve, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("barrier wait aborted")), { once: true });
+    }),
+  });
+  const sensitive = new Error("password=message-secret");
+  sensitive.name = "password=name-secret";
+  Object.assign(sensitive, { code: "23505" });
+  await assert.rejects(
+    runConcurrentOperationsAtPostgresBarrier(
+      barrier,
+      2,
+      () => [
+        Promise.reject(sensitive),
+        releaseGate.promise.then(() => "second"),
+      ],
+      { timeoutMs: 10 },
+    ),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /race operation 1 rejected before reaching the barrier \(UnknownError code 23505\)/);
+      assert.equal(error.message.includes("name-secret"), false);
+      assert.equal(error.message.includes("message-secret"), false);
+      return true;
+    },
+  );
+
+  assert.equal(state.rolledBack, true);
+  assert.equal(state.cancelled, false);
+  assert.equal(state.closed, true);
+});
+
 test("PostgreSQL barrier failure before release cleans up blocked operations", async () => {
   const { barrier, releaseGate, state } = createBarrierController();
   await assert.rejects(
