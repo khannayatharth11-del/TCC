@@ -236,6 +236,7 @@ const excludedCredentialFiles = new Set([
   "terraform.tfvars",
   "terraform.tfvars.json",
 ]);
+const exactAllowedSourcePath = ["server", "secrets.ts"].join(sep);
 
 export function shouldExclude(name: string): boolean {
   const normalizedName = name.toLowerCase();
@@ -275,9 +276,13 @@ function copyProjectTree(
   if (stat.isDirectory()) {
     mkdirSync(destination, { recursive: true, mode: 0o755 });
     for (const name of readdirSync(source)) {
-      if (shouldExclude(name)) continue;
+      const child = join(source, name);
+      const relativeChild = relative(repositoryRoot, child);
+      const exactSourceAllowed = relativeChild === exactAllowedSourcePath &&
+        lstatSync(child).isFile();
+      if (shouldExclude(name) && !exactSourceAllowed) continue;
       copyProjectTree(
-        join(source, name),
+        child,
         join(destination, name),
         repositoryRoot,
       );

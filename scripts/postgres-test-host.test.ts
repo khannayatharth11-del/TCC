@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -16,7 +17,7 @@ import {
 } from "node:fs";
 import test from "node:test";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   APPROVED_POSTGRES_RUNNER_IMAGE,
@@ -957,6 +958,85 @@ function writeFixtureFile(root: string, relativePath: string, content: string): 
   writeFileSync(file, content);
 }
 
+function trackedApplicationSourcePaths(): string[] {
+  return execFileSync("git", [
+    "ls-files",
+    "server/*.ts",
+    "scripts/*.ts",
+    "shared/**/*.ts",
+    "client/src/**/*.ts",
+    "client/src/**/*.tsx",
+  ], { cwd: projectRoot, encoding: "utf8" })
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .sort();
+}
+
+function stagedDependencyCompleteness(
+  stagedRoot: string,
+  entryPath: string,
+): string[] {
+  const missing: string[] = [];
+  const visited = new Set<string>();
+  const queue = [entryPath];
+  const resolveLocalSpecifier = (specifier: string, importer: string): string | undefined => {
+    if (specifier.startsWith("@shared/")) {
+      return join("shared", specifier.slice("@shared/".length));
+    }
+    if (specifier.startsWith("@/")) {
+      return join("client", "src", specifier.slice("@/".length));
+    }
+    if (specifier.startsWith("./") || specifier.startsWith("../")) {
+      return relative(stagedRoot, resolve(dirname(join(stagedRoot, importer)), specifier));
+    }
+    return undefined;
+  };
+  const resolveCandidate = (relativePath: string): string | undefined => {
+    const candidate = join(stagedRoot, relativePath);
+    const candidates = existsSync(candidate)
+      ? [candidate]
+      : [
+        `${candidate}.ts`,
+        `${candidate}.tsx`,
+        `${candidate}.js`,
+        `${candidate}.jsx`,
+        `${candidate}.mjs`,
+        `${candidate}.cjs`,
+        join(candidate, "index.ts"),
+        join(candidate, "index.tsx"),
+        join(candidate, "index.js"),
+        join(candidate, "index.jsx"),
+      ];
+    return candidates.find((path) => existsSync(path));
+  };
+  while (queue.length) {
+    const importer = queue.shift()!;
+    if (visited.has(importer)) continue;
+    visited.add(importer);
+    const importerPath = join(stagedRoot, importer);
+    if (!existsSync(importerPath)) {
+      missing.push(importer);
+      continue;
+    }
+    const source = readFileSync(importerPath, "utf8");
+    const importPattern =
+      /(?:from\s*|import\s*\(\s*|import\s*)["']([^"']+)["']/g;
+    for (const match of source.matchAll(importPattern)) {
+      const specifier = match[1]!;
+      const localSpecifier = resolveLocalSpecifier(specifier, importer);
+      if (!localSpecifier) continue;
+      const resolved = resolveCandidate(localSpecifier);
+      if (!resolved) {
+        missing.push(`${specifier} (${importer})`);
+        continue;
+      }
+      queue.push(relative(stagedRoot, resolved));
+    }
+  }
+  return [...new Set(missing)].sort();
+}
+
 test("existing-state credential expiry is stable and rejects expired, malformed or extended values", async (t) => {
   const { stateDirectory, secretDirectories } = createCompleteProtectedFixture();
   t.after(() => {
@@ -1088,10 +1168,23 @@ test("source staging excludes credential files and private configuration directo
     writeFixtureFile(source, `${directory}/credentials.json`, "private configuration");
   }
   writeFixtureFile(source, "terraform.tfvars", "cloud_secret = \"fixture\"");
+  writeFixtureFile(source, "server/secrets.ts", "export const safeSource = true;\n");
+  writeFixtureFile(source, "src/secrets.ts", "excluded arbitrary source\n");
+  writeFixtureFile(source, "nested/server/secrets.ts", "excluded unauthorized basename\n");
+  writeFixtureFile(source, "server/secret-utils.ts", "excluded arbitrary secret source\n");
+  writeFixtureFile(source, "secrets/server/secrets.ts", "excluded private parent source\n");
 
   try {
     stagePostgresRunnerSource(source, destination);
     assert.equal(readFileSync(join(destination, "src/app.ts"), "utf8"), "safe source\n");
+    assert.equal(
+      readFileSync(join(destination, "server/secrets.ts"), "utf8"),
+      "export const safeSource = true;\n",
+    );
+    assert.equal(existsSync(join(destination, "src/secrets.ts")), false);
+    assert.equal(existsSync(join(destination, "nested/server/secrets.ts")), false);
+    assert.equal(existsSync(join(destination, "server/secret-utils.ts")), false);
+    assert.equal(existsSync(join(destination, "secrets/server/secrets.ts")), false);
     for (const name of [".npmrc", ".netrc", ".pgpass", ".pypirc", ".git-credentials"]) {
       assert.equal(existsSync(join(destination, name)), false, `${name} must not be staged`);
     }
@@ -1123,6 +1216,14 @@ test("real runner workspace has an empty dependency mount point and preserves re
     assert.equal(isPathWithinDirectory(stagedRoot, workspace.dependenciesRoot), false);
     assert.equal(existsSync(join(stagedRoot, "node_modules", "tsx")), false);
     assert.equal(existsSync(join(stagedRoot, "server", "postgres-test-runner.ts")), true);
+    assert.equal(existsSync(join(stagedRoot, "server", "secrets.ts")), true);
+    assert.equal(
+      readFileSync(join(stagedRoot, "server", "secrets.ts"), "utf8"),
+      readFileSync(join(projectRoot, "server", "secrets.ts"), "utf8"),
+    );
+    const missingTrackedSource = trackedApplicationSourcePaths()
+      .filter((path) => !existsSync(join(stagedRoot, path)));
+    assert.deepEqual(missingTrackedSource, []);
   } finally {
     workspace.cleanup();
   }
@@ -1148,6 +1249,21 @@ test("real runner workspace has an empty dependency mount point and preserves re
   );
 });
 
+test("real staged integration workload dependency graph resolves required local modules", () => {
+  const workspace = createPostgresRunnerWorkspace();
+  try {
+    assert.deepEqual(
+      stagedDependencyCompleteness(
+        realpathSync(workspace.sourceRoot),
+        "server/postgres-integration.test.ts",
+      ),
+      [],
+    );
+  } finally {
+    workspace.cleanup();
+  }
+});
+
 test("source staging rejects symlinks to sensitive files and private directories", () => {
   const parent = mkdtempSync(join(tmpdir(), "postgres-stage-symlink-test-"));
   const source = join(parent, "repository");
@@ -1155,6 +1271,12 @@ test("source staging rejects symlinks to sensitive files and private directories
   mkdirSync(source);
   writeFixtureFile(source, ".pgpass", "password");
   writeFixtureFile(source, ".aws/credentials", "cloud password");
+  writeFixtureFile(parent, "outside-secrets.ts", "outside source\n");
+  mkdirSync(join(source, "server"));
+  symlinkSync(
+    join(parent, "outside-secrets.ts"),
+    join(source, "server", "secrets.ts"),
+  );
   symlinkSync(join(source, ".pgpass"), join(source, "ordinary-config-link"));
 
   try {
@@ -1162,6 +1284,7 @@ test("source staging rejects symlinks to sensitive files and private directories
       () => stagePostgresRunnerSource(source, destination),
       /rejects symbolic links/,
     );
+    assert.equal(existsSync(join(destination, "server", "secrets.ts")), false);
     rmSync(join(source, "ordinary-config-link"));
     symlinkSync(join(source, ".aws"), join(source, "ordinary-directory-link"));
     assert.throws(
