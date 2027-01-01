@@ -149,6 +149,34 @@ test("migrated schema verifier accepts authoritative journal hashes and required
   assert.equal(fake.queries.some((query) => /\b(INSERT|UPDATE|DELETE|ALTER|CREATE|DROP|TRUNCATE)\b/i.test(query)), false);
 });
 
+test("mocked journal query contract orders by qualified numeric source id and distinguishes lexical order", async () => {
+  // This is mocked query-contract coverage; it does not execute PostgreSQL.
+  const rows = await expectedJournalRows();
+  const fake = fakePool(rows);
+  await verifyMigratedSchema(target, proof, () => fake.pool);
+  const journalQuery = fake.queries.find((query) => query.includes("__drizzle_migrations"));
+  const expectedQuery =
+    "SELECT m.id::text AS id, m.hash, m.created_at::text AS created_at FROM drizzle.__drizzle_migrations AS m ORDER BY m.id";
+  const originalQuery =
+    "SELECT id::text AS id, hash, created_at::text AS created_at FROM drizzle.__drizzle_migrations ORDER BY id";
+  assert.equal(journalQuery, expectedQuery);
+  assert.notEqual(journalQuery, originalQuery);
+
+  const lexicalRows = [...rows].sort((left, right) => left.id.localeCompare(right.id));
+  assert.deepEqual(
+    lexicalRows.map((row) => row.id),
+    ["1", "10", "11", "2", "3", "4", "5", "6", "7", "8", "9"],
+  );
+  assert.notDeepEqual(
+    lexicalRows.map((row) => row.id),
+    rows.map((row) => row.id),
+  );
+  await assert.rejects(
+    verifyMigratedSchema(target, proof, () => fakePool(lexicalRows).pool),
+    /journal rows are missing, extra, duplicate or inconsistent/,
+  );
+});
+
 test("migrated schema verifier rejects missing, extra, duplicate, hash and timestamp drift", async () => {
   const rows = await expectedJournalRows();
   await assert.rejects(verifyMigratedSchema(target, proof, () => fakePool([]).pool), /journal rows are missing/);

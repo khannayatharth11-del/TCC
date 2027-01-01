@@ -304,7 +304,7 @@ export async function verifyMigratedSchema(
         "SELECT current_database() AS database_name, current_user AS role_name",
       );
       journalResult = await pool.query(
-        "SELECT id::text AS id, hash, created_at::text AS created_at FROM drizzle.__drizzle_migrations ORDER BY id",
+        "SELECT m.id::text AS id, m.hash, m.created_at::text AS created_at FROM drizzle.__drizzle_migrations AS m ORDER BY m.id",
       );
       schemaResult = await pool.query(
         `SELECT c.relkind::text AS relkind, col.table_name, col.column_name
