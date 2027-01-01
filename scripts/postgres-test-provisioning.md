@@ -456,6 +456,12 @@ without granting the application role additional PostgreSQL privileges:
   cluster identifier are carried in the host-generated proof mounted through
   the runner's protected secret file. The runner has no Docker socket or
   daemon access, so it cannot replace that host-side evidence.
+- The integration test entry point reuses the runner-attested target helper.
+  It requires the exact run ID, network alias, container ID, runner proof JSON,
+  canonical credential expiry and authorized database URL from the runner
+  handoff. It validates the generated database/role pair with that run ID and
+  cross-checks the proof container/run/network identity. Direct invocation
+  without the runner proof handoff fails closed.
 - SQL verifies the database and authenticated role names, OIDs, server
   version, owner status, role attributes/memberships, expiration, and
   effective database CONNECT boundary. Docker remains authoritative for
@@ -484,18 +490,50 @@ host attestations, address binding, or catalog visibility is unavailable, do
 not proceed. This workflow does not claim live acceptance based on unit tests
 or Docker metadata alone.
 
-To rerun the no-mutation preflight against the already-provisioned V4 targets,
+To rerun the no-mutation preflight against accepted V5 protected state,
 from the repository root use:
 
 ```sh
 npm run test:postgres:preflight
 ```
 
-This command reads the existing protected V4 state/credential references and
+This command reads the existing protected V5 state/credential references and
 performs the live Docker attestations and read-only SQL checks described
 above. It does not provision, bootstrap, recover, migrate, or create a new
 environment. Run it only with the approved exclusive Docker-daemon control;
 do not print or copy the credential contents.
+
+### Explicit integration-tests-only continuation
+
+The accepted V5 integration database may already contain application migrations.
+The explicit continuation command is:
+
+```sh
+npm run test:postgres -- --integration-tests-only
+```
+
+This command is for review and live execution only after independent approval.
+It does not run application migrations. It requires protected-state credential
+paths for both targets, loads and independently attests both targets, requires
+two-target preflight, permits an already-migrated integration target only in
+this explicit mode, and continues requiring an empty rehearsal target.
+
+Before the integration test child starts, the runner verifies the exact
+attested database/role, authoritative migration journal entries and SHA256
+SQL hashes, the expected migration count/order/timestamps, required application
+schema structures, and the opportunity-audit actor-integrity constraint. This
+is a bounded migrated-schema contract, not comprehensive schema equivalence.
+The verifier is read-only and emits only bounded sanitized diagnostics.
+
+The continuation starts only the existing `integration-tests` runner workload.
+It never invokes `integration-migrate`, never mutates rehearsal, and never
+falls back automatically from failed default integration execution. Unknown,
+duplicate, conflicting or unexpected CLI arguments are rejected.
+
+The default `npm run test:postgres` behavior remains unchanged: both target
+preflights, integration migration, then the separate integration test runner.
+Infrastructure acceptance does not imply application integration-test or
+migration-rehearsal acceptance.
 
 ## Abort and cleanup conditions
 
@@ -606,39 +644,36 @@ A dependency finding blocks safe infrastructure execution only if the specific
 evidence demonstrates that the affected dependency is reachable in the
 execution path and cannot be safely isolated.
 
-### Proposed V5 runbook
+### Accepted V5 execution and continuation contract
 
-Do not execute this runbook in this iteration.
+The accepted V5 live preflight has already passed both disposable targets.
+The current application integration-test continuation is a separate explicit
+workflow and remains pending independent review/approval.
 
 1. Verify repository branch, HEAD, clean working tree, Node/npm/Docker versions,
-   and the exact approved checkpoint. Stop if any differs.
+   and the exact accepted checkpoint. Stop if any differs.
 2. Verify Docker daemon availability, active context, daemon identity and trusted
    exclusive control. Confirm no other Docker client can change resources.
-3. Run read-only `plan` and `images verify`; verify the exact approved image
-   digests and repository references. Stop on mismatch or unavailable image.
-4. Create a new dedicated disposable state directory with an absolute,
-   symlink-free path. Never reuse V1-V4 state or credentials.
-5. Authorize creation and bootstrap for two independent targets. Record the
-   state directory, run IDs and container IDs without printing secrets.
-6. Run two-target live preflight. Both targets must pass the same Docker and SQL
+3. Verify the accepted V5 protected state paths for both targets. Both paths
+   must be present, complete and cross-manifest consistent.
+4. Run two-target live preflight. Both targets must pass the same Docker and SQL
    attestations. Stop on any failed requirement code or SQLSTATE category.
-7. Run integration and migration rehearsal sequencing only after both preflights
-   pass. Run integration first, then migration rehearsal, as documented by the
-   existing workflow. Do not run live integration or migration in this iteration.
-8. Expected success: both target proofs are distinct and isolated; both database
-   identities, roles, ports, addresses, clusters and privileges match; both
-   catalogs are empty where required; both preflights return success; the
-   integration/migration workflow reaches its documented success output.
-9. Stop immediately on age-limit failure, container-user or working-directory
-   mismatch, digest mismatch, daemon control loss, unexpected resource
-   attachment, catalog permission error, malformed result shape/type, changed
-   cluster identity, or any bounded failed requirement code.
+5. For the explicit integration-tests-only continuation, require both protected
+   state paths, both preflights, integrationRequireEmpty=false, and
+   rehearsalRequireEmpty=true.
+6. Before the integration test child starts, require migrated-schema verification
+   for the exact attested integration database/role and authoritative journal.
+7. Run only the existing integration test workload. Never invoke application
+   migrations or mutate rehearsal.
+8. Expected success: both target proofs remain distinct and isolated; integration
+   database journal/schema contract passes; rehearsal remains empty; only the
+   integration test runner executes; cleanup completes.
+9. Stop immediately on age-limit, expiry, container, digest, daemon-control,
+   resource-attachment, catalog, malformed-result, cluster, cross-manifest,
+   migrated-schema or bounded requirement-code failure.
 10. Preserve resource ownership and cleanup requirements. Remove only exact
-    runner containers and temporary secret files created by the run. After
-    separately authorized cleanup, remove only exact database containers,
-    networks and volumes for the recorded run IDs. Old V1-V4 resources require
-    separately authorized cleanup and are not assumed to exist.
+    runner containers and temporary secret files created by the run. Database
+    containers, networks and volumes require separately authorized cleanup.
 
-Live acceptance requires both disposable PostgreSQL targets to pass two-target
-preflight. Unit tests, Docker metadata alone and one-target success do not
-constitute final infrastructure acceptance.
+Step 1 infrastructure acceptance is complete. Application integration-test and
+migration-rehearsal acceptance remain separate pending decisions.

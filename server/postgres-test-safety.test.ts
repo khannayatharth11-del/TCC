@@ -35,6 +35,8 @@ import {
   assertDockerMetadataConfig,
   parseDockerJsonSingle,
   parseDisposablePostgresTarget,
+  parseIntegrationTestEntryTarget,
+  parseRunnerProof,
   parseLiveCredentialExpiry,
   parsePostgresClusterIdentity,
   parseDisposableRunId,
@@ -355,6 +357,47 @@ test("disposable PostgreSQL target accepts only its exact attested internal-netw
   assert.equal(target.databaseName, "cyberconnect_test");
   assert.equal(target.username, "cyber_test_role");
   assert.equal(target.connectionString, safeUrl);
+});
+
+test("integration entry-point validation accepts generated identity and rejects direct invocation", () => {
+  const suffix = runId.replace(/-/g, "");
+  const generatedDatabase = `cyberconnect_test_${suffix}`;
+  const generatedRole = `cyberconnect_app_${suffix}`;
+  const generatedUrl = `postgresql://${generatedRole}:${dummyPassword}@${networkAlias}:5432/${generatedDatabase}`;
+  const expiry = new Date(Date.now() + 60_000).toISOString();
+  const proof = {
+    ...containerProof,
+    runId,
+    networkAlias,
+    volumeName: disposablePostgresVolumeName(runId),
+  };
+  const environment: NodeJS.ProcessEnv = {
+    CYBERCONNECT_PG_TEST_RUN_ID: runId,
+    CYBERCONNECT_PG_TEST_NETWORK_ALIAS: networkAlias,
+    CYBERCONNECT_PG_TEST_CONTAINER_ID: proof.containerId,
+    CYBERCONNECT_PG_TEST_DATABASE_URL: generatedUrl,
+    CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON: JSON.stringify(proof),
+    CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY: expiry,
+    DATABASE_URL: generatedUrl,
+    DATABASE_TARGET: "development",
+    DATABASE_EXPECTED_HOST: networkAlias,
+  };
+  const parsed = parseIntegrationTestEntryTarget(environment);
+  assert.equal(parsed.target.databaseName, generatedDatabase);
+  assert.equal(parsed.target.username, generatedRole);
+  assert.equal(parsed.target.credentialExpiry, expiry);
+  assert.equal(parsed.proof.containerId, proof.containerId);
+
+  assert.throws(() => parseIntegrationTestEntryTarget({ ...environment, CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON: undefined }), /proof is missing/);
+  assert.throws(() => parseIntegrationTestEntryTarget({ ...environment, CYBERCONNECT_PG_TEST_CONTAINER_ID: otherContainerId }), /container identity does not match/);
+  assert.throws(() => parseIntegrationTestEntryTarget({ ...environment, CYBERCONNECT_PG_TEST_RUN_ID: undefined }), /CYBERCONNECT_PG_TEST_RUN_ID/);
+  assert.throws(() => parseIntegrationTestEntryTarget({ ...environment, CYBERCONNECT_PG_TEST_NETWORK_ALIAS: "another-alias" }), /attested internal-network alias/);
+  assert.throws(() => parseIntegrationTestEntryTarget({ ...environment, CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY: "not-a-date" }), /missing, malformed or expired/);
+  assert.throws(() => parseIntegrationTestEntryTarget({ ...environment, CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON: "not-json" }), /proof is malformed/);
+  assert.throws(() => parseIntegrationTestEntryTarget({
+    ...environment,
+    CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON: JSON.stringify({ ...proof, runId: rehearsalRunId }),
+  }), /proof does not match/);
 });
 
 test("live credential expiry parser rejects missing, empty, malformed and expired values", () => {
@@ -1157,6 +1200,14 @@ test("runner network attestation permits exactly one expected internal network",
       /additional or missing PostgreSQL runner runtime endpoint|runtime network identity mismatch|Unexpected IPv6 PostgreSQL runner runtime endpoint/,
     );
   }
+});
+
+test("runner proof parser requires the approved pinned image digest", () => {
+  const proof = {
+    ...containerProof,
+    imageDigest: "f".repeat(64),
+  };
+  assert.throws(() => parseRunnerProof(proof), /does not match the target run/);
 });
 
 test("runner accepts generated credentials only for the exact attested database, role and alias", async () => {

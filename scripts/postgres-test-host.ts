@@ -378,9 +378,13 @@ export function clearPostgresTestEnvironment(environment: NodeJS.ProcessEnv = pr
 export async function loadPostgresTarget(
   kind: PostgresTargetKind,
   mountInspector: SecretMountInspector = new FindmntMountInspector(),
+  requireProtectedState = false,
 ): Promise<DisposablePostgresPreflightTarget> {
   const prefix = kind === "integration" ? "CYBERCONNECT_PG_TEST" : "CYBERCONNECT_PG_MIGRATION";
   const secretStatePath = process.env[`${prefix}_SECRET_STATE`];
+  if (requireProtectedState && !secretStatePath) {
+    throw new Error("Protected PostgreSQL secret state path is required for tests-only continuation");
+  }
   if (secretStatePath) {
     if (
       !isAbsolute(secretStatePath) ||

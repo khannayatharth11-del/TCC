@@ -198,6 +198,24 @@ test("protected target loading rejects incomplete secret and bootstrap state", a
   );
 });
 
+test("tests-only continuation requires protected-state credential paths for both targets", async () => {
+  const previous = process.env.CYBERCONNECT_PG_TEST_SECRET_STATE;
+  const previousMigration = process.env.CYBERCONNECT_PG_MIGRATION_SECRET_STATE;
+  delete process.env.CYBERCONNECT_PG_TEST_SECRET_STATE;
+  delete process.env.CYBERCONNECT_PG_MIGRATION_SECRET_STATE;
+  try {
+    await assert.rejects(
+      loadPostgresTarget("integration", undefined, true),
+      /secret state path is required/,
+    );
+  } finally {
+    if (previous === undefined) delete process.env.CYBERCONNECT_PG_TEST_SECRET_STATE;
+    else process.env.CYBERCONNECT_PG_TEST_SECRET_STATE = previous;
+    if (previousMigration === undefined) delete process.env.CYBERCONNECT_PG_MIGRATION_SECRET_STATE;
+    else process.env.CYBERCONNECT_PG_MIGRATION_SECRET_STATE = previousMigration;
+  }
+});
+
 test("runner target loading validates persisted manifests and secret files before returning credentials", async (t) => {
   const { stateDirectory, secretDirectories } = createCompleteProtectedFixture();
   t.after(() => {

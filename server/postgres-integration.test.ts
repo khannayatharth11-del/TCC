@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { after, before, test, type TestContext } from "node:test";
 import { and, eq, inArray, or } from "drizzle-orm";
+import { Pool } from "pg";
 import {
   content,
   events,
@@ -19,28 +20,14 @@ import {
 } from "@shared/schema";
 import {
   disposableDatabaseEnvironment,
-  disposablePostgresNetworkAlias,
-  parseDisposablePostgresTarget,
-  parseDisposableRunId,
+  parseIntegrationTestEntryTarget,
 } from "./postgres-test-safety";
 import {
   runConcurrentOperationsAtPostgresBarrier,
   type PostgresRaceBarrierController,
 } from "./postgres-test-barrier";
 
-const runId = parseDisposableRunId(
-  process.env.CYBERCONNECT_PG_TEST_RUN_ID,
-  "CYBERCONNECT_PG_TEST_RUN_ID",
-);
-const networkAlias = disposablePostgresNetworkAlias(runId);
-const target = parseDisposablePostgresTarget(
-  process.env.CYBERCONNECT_PG_TEST_DATABASE_URL,
-  "CYBERCONNECT_PG_TEST_DATABASE_URL",
-  networkAlias,
-);
-if (process.env.CYBERCONNECT_PG_TEST_NETWORK_ALIAS !== networkAlias) {
-  throw new Error("PostgreSQL integration tests require the attested internal-network alias");
-}
+const { target } = parseIntegrationTestEntryTarget(process.env);
 Object.assign(process.env, disposableDatabaseEnvironment(target));
 
 type TestFixture = Awaited<ReturnType<typeof createFixture>>;
@@ -292,6 +279,7 @@ function createDatabaseBarrierController(
   let coordinator: import("pg").PoolClient | undefined;
   let coordinatorPid = 0;
   let transactionOpen = false;
+  let pollingPool: import("pg").Pool | undefined;
   const observedPids = new Set<number>();
 
   return {
@@ -310,9 +298,26 @@ function createDatabaseBarrierController(
     },
     async waitForCompetitors(signal) {
       const deadline = Date.now() + databaseBarrierTimeoutMs;
-      while (Date.now() < deadline && !signal.aborted) {
-        const result = await pool.query<{ pid: number; query: string }>(
-          {
+      pollingPool ??= new Pool({
+        connectionString: target.connectionString,
+        connectionTimeoutMillis: databaseBarrierTimeoutMs,
+        query_timeout: databaseBarrierTimeoutMs,
+        statement_timeout: databaseBarrierTimeoutMs,
+      });
+      const client = await pollingPool.connect();
+      let sessionTimeoutSet = false;
+      let sessionTimeoutReset = false;
+      let unsafeState = false;
+      try {
+        try {
+          await client.query(`SET statement_timeout = '${databaseBarrierTimeoutMs}ms'`);
+          sessionTimeoutSet = true;
+        } catch {
+          unsafeState = true;
+          throw new Error("PostgreSQL barrier polling timeout could not be configured");
+        }
+        while (Date.now() < deadline && !signal.aborted) {
+          const result = await client.query<{ pid: number; query: string }>({
             text: `SELECT pid, query
                      FROM pg_stat_activity
                     WHERE datname = current_database()
@@ -321,30 +326,45 @@ function createDatabaseBarrierController(
                       AND state = 'active'
                       AND wait_event_type = 'Lock'`,
             values: [coordinatorPid],
-            query_timeout: databaseBarrierTimeoutMs,
-          },
-        );
-        const candidates = result.rows.filter((candidate) =>
-          expectedQueries.some((needle) =>
-            candidate.query.toLowerCase().includes(needle.toLowerCase()),
-          ),
-        );
-        for (const candidate of candidates) observedPids.add(Number(candidate.pid));
-
-        const usedPids = new Set<number>();
-        const matched = expectedQueries.every((needle) => {
-          const candidate = candidates.find((row) =>
-            !usedPids.has(Number(row.pid)) &&
-            row.query.toLowerCase().includes(needle.toLowerCase()),
+          });
+          if (signal.aborted) throw new Error("PostgreSQL barrier polling aborted");
+          const candidates = result.rows.filter((candidate) =>
+            expectedQueries.some((needle) =>
+              candidate.query.toLowerCase().includes(needle.toLowerCase()),
+            ),
           );
-          if (!candidate) return false;
-          usedPids.add(Number(candidate.pid));
-          return true;
-        });
-        if (matched) return [...usedPids];
-        await new Promise((resolve) => setTimeout(resolve, 20));
+          for (const candidate of candidates) observedPids.add(Number(candidate.pid));
+
+          const usedPids = new Set<number>();
+          const matched = expectedQueries.every((needle) => {
+            const candidate = candidates.find((row) =>
+              !usedPids.has(Number(row.pid)) &&
+              row.query.toLowerCase().includes(needle.toLowerCase()),
+            );
+            if (!candidate) return false;
+            usedPids.add(Number(candidate.pid));
+            return true;
+          });
+          if (matched) return [...usedPids];
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+        if (signal.aborted) throw new Error("PostgreSQL barrier polling aborted");
+        throw new Error("Timed out waiting for independent PostgreSQL lock waiters");
+      } finally {
+        if (sessionTimeoutSet && !unsafeState) {
+          try {
+            await client.query("RESET statement_timeout");
+            sessionTimeoutReset = true;
+          } catch {
+            unsafeState = true;
+          }
+        }
+        if (unsafeState || (sessionTimeoutSet && !sessionTimeoutReset)) {
+          client.release(true);
+        } else {
+          client.release();
+        }
       }
-      throw new Error("Timed out waiting for independent PostgreSQL lock waiters");
     },
     async release() {
       if (!coordinator || !transactionOpen) throw new Error("PostgreSQL barrier transaction is not active");
@@ -374,13 +394,16 @@ function createDatabaseBarrierController(
       );
     },
     async close() {
-      if (!coordinator) return;
       try {
-        if (transactionOpen) await coordinator.query("ROLLBACK");
+        if (coordinator && transactionOpen) await coordinator.query("ROLLBACK");
       } finally {
         transactionOpen = false;
-        coordinator.release();
-        coordinator = undefined;
+        if (coordinator) {
+          coordinator.release();
+          coordinator = undefined;
+        }
+        await pollingPool?.end();
+        pollingPool = undefined;
       }
     },
   };
@@ -630,6 +653,10 @@ test("concurrent owner removals, transfers and revocations retain an active owne
       eq(organizationMemberships.userId, fixture.userIds.eventManager),
     ))
     .limit(1);
+  type RevocationRaceResult =
+    | { kind: "revocation"; status: Awaited<ReturnType<typeof membershipStorage.revokeMember>> }
+    | { kind: "event"; event: NonNullable<Awaited<ReturnType<typeof organizationStorage.createOrganizationEvent>>> }
+    | { kind: "no-event"; event: undefined };
   const sensitiveOperationRace = await runConcurrentAtDatabaseBarrier(
     [{ table: "organizations", id: organizationId }],
     ["FOR UPDATE", "FOR UPDATE"],
@@ -638,16 +665,19 @@ test("concurrent owner removals, transfers and revocations retain an active owne
         activeOwner.userId,
         organizationId,
         revocationTarget.id,
-      ),
+      ).then((status): RevocationRaceResult => ({ kind: "revocation", status })),
       organizationStorage.createOrganizationEvent(
         fixture.userIds.eventManager,
         organizationId,
         eventInput("Revocation race event"),
-      ),
+      ).then((event): RevocationRaceResult => event
+        ? { kind: "event", event }
+        : { kind: "no-event", event: undefined }),
     ],
   );
   const [revocationResult, sensitiveOperation] = sensitiveOperationRace.results;
-  assert.equal(revocationResult, "ok");
+  assert.equal(revocationResult.kind, "revocation");
+  assert.equal(revocationResult.status, "ok");
 
   const revocationAuditResult = await pool.query<{ id: number }>(
     `SELECT id FROM opportunity_audit_events
@@ -659,13 +689,14 @@ test("concurrent owner removals, transfers and revocations retain an active owne
   const [revocationAudit] = revocationAuditResult.rows;
   assert.ok(revocationAudit);
 
-  if (sensitiveOperation) {
+  assert.ok(sensitiveOperation.kind === "event" || sensitiveOperation.kind === "no-event");
+  if (sensitiveOperation.kind === "event") {
     const operationAuditResult = await pool.query<{ id: number }>(
       `SELECT id FROM opportunity_audit_events
         WHERE organization_id = $1 AND actor_user_id = $2
           AND action = 'organization_event_created'
           AND details->>'eventId' = $3`,
-      [organizationId, fixture.userIds.eventManager, String(sensitiveOperation.id)],
+      [organizationId, fixture.userIds.eventManager, String(sensitiveOperation.event.id)],
     );
     const [operationAudit] = operationAuditResult.rows;
     assert.ok(operationAudit);
@@ -830,23 +861,31 @@ test("invitation decline, revocation, expiry and competing acceptance/revocation
 
   const contested = await invite(fixture.emails.recipient);
   assert.ok(contested.invitation);
+  type InvitationRaceResult = {
+    kind: "acceptance" | "revocation";
+    result: Awaited<ReturnType<typeof membershipStorage.acceptInvitation>> | undefined;
+    status: Awaited<ReturnType<typeof membershipStorage.revokeInvitation>> | undefined;
+  };
   const invitationRace = await runConcurrentAtDatabaseBarrier(
     [{ table: "organizations", id: organizationId }],
     ["FOR UPDATE", "FOR UPDATE"],
     () => [
-      membershipStorage.acceptInvitation(fixture.userIds.recipient, contested.hash),
+      membershipStorage.acceptInvitation(fixture.userIds.recipient, contested.hash)
+        .then((result): InvitationRaceResult => ({ kind: "acceptance", result, status: undefined })),
       membershipStorage.revokeInvitation(
         fixture.userIds.owner,
         organizationId,
         contested.invitation!.id,
-      ),
+      ).then((status): InvitationRaceResult => ({ kind: "revocation", result: undefined, status })),
     ],
   );
   const [acceptance, revocation] = invitationRace.results;
+  assert.equal(acceptance.kind, "acceptance");
+  assert.equal(revocation.kind, "revocation");
   const finalInvitation = await getInvitation(contested.invitation!.id);
   assert.ok(["accepted", "revoked"].includes(finalInvitation?.status ?? ""));
   assert.equal(
-    Number(acceptance !== undefined) + Number(revocation === "ok"),
+    Number(acceptance.result !== undefined) + Number(revocation.status === "ok"),
     1,
   );
 
@@ -1313,6 +1352,11 @@ test("profile updates are allowlisted, atomic with audit, and concurrent publica
     await removeTrigger();
   }
 
+  type ProfileRaceResult = {
+    kind: "publication" | "profile";
+    status: Awaited<ReturnType<typeof organizationStorage.setPublicOrganizationProfile>> | undefined;
+    profile: Awaited<ReturnType<typeof organizationStorage.updateOrganizationProfile>> | undefined;
+  };
   const profileRace = await runConcurrentAtDatabaseBarrier(
     [{ table: "organizations", id: organizationId }],
     ['UPDATE "organizations"', 'UPDATE "organizations"'],
@@ -1321,17 +1365,20 @@ test("profile updates are allowlisted, atomic with audit, and concurrent publica
         fixture.userIds.owner,
         organizationId,
         true,
-      ),
+      ).then((status): ProfileRaceResult => ({ kind: "publication", status, profile: undefined })),
       organizationStorage.updateOrganizationProfile(
         fixture.userIds.administrator,
         organizationId,
         organizationProfileUpdateSchema.parse({ headquartersCity: "Synthetic City" }),
-      ),
+      ).then((profile): ProfileRaceResult => ({ kind: "profile", status: undefined, profile })),
     ],
   );
   const [publication, profile] = profileRace.results;
-  assert.equal(publication, true);
-  assert.equal(profile?.headquartersCity, "Synthetic City");
+  assert.equal(publication.kind, "publication");
+  assert.equal(profile.kind, "profile");
+  assert.equal(publication.status, true);
+  assert.ok(profile.profile);
+  assert.equal(profile.profile.headquartersCity, "Synthetic City");
   const [finalOrganization] = await database.select({
     description: organizations.description,
     headquartersCity: organizations.headquartersCity,

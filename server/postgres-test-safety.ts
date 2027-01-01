@@ -430,6 +430,144 @@ export function parseDisposablePostgresTarget(
   };
 }
 
+export interface RunnerAttestedTarget {
+  target: DisposablePostgresTarget;
+  proof: DisposablePostgresContainerProof;
+  runId: string;
+  networkAlias: string;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+export function parseRunnerProof(value: unknown): DisposablePostgresContainerProof {
+  if (!isRecord(value) ||
+      typeof value.containerId !== "string" ||
+      !/^[a-f0-9]{64}$/i.test(value.containerId) ||
+      typeof value.runId !== "string" ||
+      typeof value.volumeName !== "string" ||
+      typeof value.networkId !== "string" ||
+      typeof value.networkName !== "string" ||
+      typeof value.networkAlias !== "string" ||
+      typeof value.dataDirectory !== "string" ||
+      typeof value.imageDigest !== "string" ||
+      !Array.isArray(value.containerAddresses) ||
+      !value.containerAddresses.every((address) => typeof address === "string" && isIPv4(address)) ||
+      value.containerAddresses.length === 0 ||
+      value.databasePort !== 5432 ||
+      (value.clusterIdentity !== undefined &&
+        (typeof value.clusterIdentity !== "string" || !/^[0-9]+$/.test(value.clusterIdentity)))) {
+    throw new Error("Host-attested PostgreSQL container proof is malformed");
+  }
+  const runId = parseDisposableRunId(value.runId, "Host-attested PostgreSQL run ID");
+  const containerId = parseDisposableContainerId(value.containerId, "Host-attested PostgreSQL container ID");
+  if (
+    value.volumeName !== disposablePostgresVolumeName(runId) ||
+    value.networkAlias !== disposablePostgresNetworkAlias(runId) ||
+    value.networkId.length === 0 ||
+    value.networkName.length === 0 ||
+    value.dataDirectory.length === 0 ||
+    value.imageDigest !== APPROVED_POSTGRES_IMAGE_DIGEST
+  ) {
+    throw new Error("Host-attested PostgreSQL container proof does not match the target run");
+  }
+  return {
+    containerId,
+    runId,
+    volumeName: value.volumeName,
+    networkId: value.networkId,
+    networkName: value.networkName,
+    networkAlias: value.networkAlias,
+    clusterIdentity: value.clusterIdentity,
+    dataDirectory: value.dataDirectory,
+    imageDigest: value.imageDigest,
+    containerAddresses: [...value.containerAddresses],
+    databasePort: value.databasePort,
+  };
+}
+
+export function parseRunnerAttestedTarget(
+  environment: NodeJS.ProcessEnv,
+  connectionString: string | undefined,
+  variableName: string,
+  runId: string,
+  networkAlias: string,
+): RunnerAttestedTarget {
+  const normalizedRunId = parseDisposableRunId(runId, "Attested PostgreSQL run ID");
+  if (networkAlias !== disposablePostgresNetworkAlias(normalizedRunId)) {
+    throw new Error("Attested PostgreSQL network alias does not match the run ID");
+  }
+  const serializedProof = environment.CYBERCONNECT_POSTGRES_RUNNER_PROOF_JSON;
+  if (!serializedProof) {
+    throw new Error("Host-attested PostgreSQL container proof is missing");
+  }
+  let proof: DisposablePostgresContainerProof;
+  try {
+    proof = parseRunnerProof(JSON.parse(serializedProof));
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Host-attested PostgreSQL container proof")) {
+      throw error;
+    }
+    throw new Error("Host-attested PostgreSQL container proof is malformed");
+  }
+  if (
+    proof.runId !== normalizedRunId ||
+    proof.networkAlias !== networkAlias ||
+    proof.volumeName !== disposablePostgresVolumeName(normalizedRunId) ||
+    proof.databasePort !== 5432 ||
+    !proof.clusterIdentity ||
+    proof.containerAddresses.length === 0
+  ) {
+    throw new Error("Host-attested PostgreSQL container proof does not match the target run");
+  }
+  const expectedCredentialExpiry = environment.CYBERCONNECT_POSTGRES_RUNNER_CREDENTIAL_EXPIRY;
+  if (!expectedCredentialExpiry) {
+    throw new Error("PostgreSQL runner requires an exact expected credential expiry");
+  }
+  const target = parseDisposablePostgresTarget(
+    connectionString,
+    variableName,
+    networkAlias,
+    normalizedRunId,
+    parseLiveCredentialExpiry(expectedCredentialExpiry),
+  );
+  if (
+    environment.DATABASE_URL !== target.connectionString ||
+    environment.DATABASE_TARGET !== "development" ||
+    environment.DATABASE_EXPECTED_HOST !== networkAlias
+  ) {
+    throw new Error("Database environment does not match the verified PostgreSQL network target");
+  }
+  return { target, proof, runId: normalizedRunId, networkAlias };
+}
+
+export function parseIntegrationTestEntryTarget(environment: NodeJS.ProcessEnv): RunnerAttestedTarget {
+  const runId = parseDisposableRunId(
+    environment.CYBERCONNECT_PG_TEST_RUN_ID,
+    "CYBERCONNECT_PG_TEST_RUN_ID",
+  );
+  const networkAlias = disposablePostgresNetworkAlias(runId);
+  if (environment.CYBERCONNECT_PG_TEST_NETWORK_ALIAS !== networkAlias) {
+    throw new Error("PostgreSQL integration tests require the attested internal-network alias");
+  }
+  const containerId = parseDisposableContainerId(
+    environment.CYBERCONNECT_PG_TEST_CONTAINER_ID,
+    "CYBERCONNECT_PG_TEST_CONTAINER_ID",
+  );
+  const parsed = parseRunnerAttestedTarget(
+    environment,
+    environment.CYBERCONNECT_PG_TEST_DATABASE_URL,
+    "CYBERCONNECT_PG_TEST_DATABASE_URL",
+    runId,
+    networkAlias,
+  );
+  if (parsed.proof.containerId !== containerId) {
+    throw new Error("PostgreSQL integration test container identity does not match the runner proof");
+  }
+  return parsed;
+}
+
 export function parseLiveCredentialExpiry(value: string): string {
   const expiryMs = Date.parse(value);
   if (!Number.isFinite(expiryMs) ||
