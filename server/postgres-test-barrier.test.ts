@@ -139,6 +139,93 @@ test("PostgreSQL barrier timeout includes sanitized operation and polling diagno
   assert.equal(state.closed, true);
 });
 
+test("PostgreSQL barrier preserves valid zero-backend diagnostic snapshots", async () => {
+  for (const observedCandidates of [0, 2]) {
+    const snapshot =
+      `attempts=12 elapsedMs=50 observedCandidates=${observedCandidates} ` +
+      "relevantCandidates=0 distinctBackends=0 backends=none " +
+      "expectedPredicates=1:false,2:false";
+
+    const { barrier, releaseGate, state } = createBarrierController({
+      diagnosticSnapshot: () => snapshot,
+      waitForCompetitors: async () => {
+        throw createPostgresRaceDiagnostic(
+          "barrier-wait",
+          "Timed out waiting for independent PostgreSQL lock waiters",
+        );
+      },
+    });
+
+    await assert.rejects(
+      runConcurrentOperationsAtPostgresBarrier(
+        barrier,
+        2,
+        () => [
+          releaseGate.promise.then(() => "first"),
+          releaseGate.promise.then(() => "second"),
+        ],
+        { timeoutMs: 100 },
+      ),
+      (error: unknown) => {
+        const sanitized = sanitizePostgresRaceError(error);
+        assert.ok(sanitized.message.includes(snapshot));
+        assert.match(sanitized.message, /operations=1:started,2:started/);
+        return true;
+      },
+    );
+
+    assert.equal(state.rolledBack, true);
+    assert.equal(state.closed, true);
+  }
+});
+
+test("PostgreSQL barrier rejects malformed zero-backend diagnostic snapshots", async () => {
+  const prefix =
+    "attempts=12 elapsedMs=50 observedCandidates=0 relevantCandidates=0 ";
+
+  const snapshots = [
+    prefix + "distinctBackends=1 backends=none expectedPredicates=1:false,2:false",
+    prefix + "distinctBackends=0 backends=none expectedPredicates=2:false,1:false",
+    prefix + "distinctBackends=0 backends=none expectedPredicates=1:false,3:false",
+    prefix + "distinctBackends=0 backends=none expectedPredicates=1:false password=synthetic-secret",
+  ];
+
+  for (const snapshot of snapshots) {
+    const { barrier, releaseGate, state } = createBarrierController({
+      diagnosticSnapshot: () => snapshot,
+      waitForCompetitors: async () => {
+        throw createPostgresRaceDiagnostic(
+          "barrier-wait",
+          "Timed out waiting for independent PostgreSQL lock waiters",
+        );
+      },
+    });
+
+    await assert.rejects(
+      runConcurrentOperationsAtPostgresBarrier(
+        barrier,
+        2,
+        () => [
+          releaseGate.promise.then(() => "first"),
+          releaseGate.promise.then(() => "second"),
+        ],
+        { timeoutMs: 100 },
+      ),
+      (error: unknown) => {
+        const sanitized = sanitizePostgresRaceError(error);
+        assert.equal(
+          sanitized.message,
+          "Timed out waiting for independent PostgreSQL lock waiters operations=1:started,2:started",
+        );
+        return true;
+      },
+    );
+
+    assert.equal(state.rolledBack, true);
+    assert.equal(state.closed, true);
+  }
+});
+
 test("PostgreSQL barrier reports sanitized operation rejection before synchronization", async () => {
   const { barrier, releaseGate, state } = createBarrierController({
     waitForCompetitors: (signal) => new Promise((_resolve, reject) => {

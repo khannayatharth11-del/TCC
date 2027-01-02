@@ -219,6 +219,7 @@ function sanitizeDiagnosticSnapshot(snapshot: string): string | undefined {
         const pid = Number(detailMatch[1]);
         if (!Number.isInteger(pid) || pid <= 0 || seenPids.has(pid)) return undefined;
         seenPids.add(pid);
+      }
     }
     if (expectedPredicates === "none") return snapshot;
     const predicateIndices = expectedPredicates.split(",").map((predicate) =>
@@ -228,7 +229,6 @@ function sanitizeDiagnosticSnapshot(snapshot: string): string | undefined {
       return undefined;
     }
     return snapshot;
-  }
 }
 
 function sanitizePostgresRaceErrorWithBounds(
